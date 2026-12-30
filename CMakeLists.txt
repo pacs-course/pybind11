@@ -99,22 +99,39 @@ option(PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION
        "To enforce that a handle_type_name<> specialization exists" OFF)
 option(PYBIND11_SIMPLE_GIL_MANAGEMENT
        "Use simpler GIL management logic that does not support disassociation" OFF)
+set(PYBIND11_TYPE_CREATION_VIA_SPEC
+    ""
+    CACHE
+      STRING
+      "Create type objects with PyType_FromMetaclass: ON, OFF, or empty for the default (ON on CPython 3.12+)"
+)
 set(PYBIND11_INTERNALS_VERSION
     ""
     CACHE STRING "Override the ABI version, may be used to enable the unstable ABI.")
-# Record whether the project set this before option() supplies its OFF default, so
-# pybind11Common.cmake can apply its CMP0190-aware default without clobbering an explicit value.
-if(NOT DEFINED PYBIND11_USE_CROSSCOMPILING)
-  set(_PYBIND11_USE_CROSSCOMPILING_DEFAULTED ON)
+# CMP0190 prohibits calling FindPython with both Interpreter and Development components
+# when cross-compiling, unless CMAKE_CROSSCOMPILING_EMULATOR is defined. Compute the default
+# here, before option() caches it, so that a reconfigure keeps it (pybind11Common.cmake applies
+# the same default for find_package() consumers, where the option does not exist).
+#
+# Without CMP0190, FindPython cannot query the ABI flags of the interpreter when
+# cross-compiling and drops a free-threaded ABI requested with Python_FIND_ABI, so also
+# default to ON in that case.
+set(_pybind11_use_crosscompiling_default OFF)
+if(NOT DEFINED CMAKE_CROSSCOMPILING_EMULATOR)
+  set(_pybind11_cmp0190 "OLD")
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.1")
+    cmake_policy(GET CMP0190 _pybind11_cmp0190)
+  endif()
+  string(TOUPPER "${Python_FIND_ABI}" _pybind11_find_abi)
+  if(_pybind11_cmp0190 STREQUAL "NEW" OR _pybind11_find_abi MATCHES
+                                         "^[^;]*;[^;]*;[^;]*;(ON|TRUE|YES|Y|1)$")
+    set(_pybind11_use_crosscompiling_default ON)
+  endif()
 endif()
-option(PYBIND11_USE_CROSSCOMPILING "Respect CMAKE_CROSSCOMPILING" OFF)
 
-if(PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION)
-  add_compile_definitions(PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION)
-endif()
-if(PYBIND11_SIMPLE_GIL_MANAGEMENT)
-  add_compile_definitions(PYBIND11_SIMPLE_GIL_MANAGEMENT)
-endif()
+option(PYBIND11_USE_CROSSCOMPILING "Respect CMAKE_CROSSCOMPILING"
+       ${_pybind11_use_crosscompiling_default})
+option(PYBIND11_BUILD_FUZZERS "Build the OSS-Fuzz harnesses" OFF)
 
 cmake_dependent_option(
   USE_PYTHON_INCLUDE_DIR
@@ -123,7 +140,7 @@ cmake_dependent_option(
 
 set(PYBIND11_FINDPYTHON
     ${_pybind11_findpython_default}
-    CACHE STRING "Force new FindPython - NEW, OLD, COMPAT")
+    CACHE STRING "Force new FindPython - ON, OFF, COMPAT")
 
 if(PYBIND11_MASTER_PROJECT)
 
@@ -176,7 +193,7 @@ if(PYBIND11_MASTER_PROJECT)
     if(NOT DEFINED Python3_EXECUTABLE
        AND NOT DEFINED Python_EXECUTABLE
        AND NOT DEFINED Python_ROOT_DIR
-       AND NOT DEFINED ENV{VIRTUALENV}
+       AND NOT DEFINED ENV{VIRTUAL_ENV}
        AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.venv")
       message(STATUS "Autodetecting Python in virtual environment")
       set(Python_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.venv")
@@ -197,24 +214,34 @@ endif()
 
 set(PYBIND11_HEADERS
     include/pybind11/detail/argument_vector.h
+    include/pybind11/detail/class-inl.h
     include/pybind11/detail/class.h
+    include/pybind11/detail/common-inl.h
     include/pybind11/detail/common.h
+    include/pybind11/detail/cpp_conduit-inl.h
     include/pybind11/detail/cpp_conduit.h
     include/pybind11/detail/descr.h
     include/pybind11/detail/dynamic_raw_ptr_cast_if_possible.h
+    include/pybind11/detail/exception_translation-inl.h
     include/pybind11/detail/exception_translation.h
+    include/pybind11/detail/function_record_pyobject-inl.h
     include/pybind11/detail/function_record_pyobject.h
     include/pybind11/detail/function_ref.h
     include/pybind11/detail/holder_caster_foreign_helpers.h
     include/pybind11/detail/init.h
+    include/pybind11/detail/internals-inl.h
     include/pybind11/detail/internals.h
+    include/pybind11/detail/native_enum_data-inl.h
     include/pybind11/detail/native_enum_data.h
     include/pybind11/detail/pybind11_namespace_macros.h
     include/pybind11/detail/struct_smart_holder.h
+    include/pybind11/detail/type_caster_base-inl.h
     include/pybind11/detail/type_caster_base.h
+    include/pybind11/detail/typeid-inl.h
     include/pybind11/detail/typeid.h
     include/pybind11/detail/using_smart_holder.h
     include/pybind11/detail/value_and_holder.h
+    include/pybind11/attr-inl.h
     include/pybind11/attr.h
     include/pybind11/buffer_info.h
     include/pybind11/cast.h
@@ -232,6 +259,7 @@ set(PYBIND11_HEADERS
     include/pybind11/eigen/tensor.h
     include/pybind11/embed.h
     include/pybind11/eval.h
+    include/pybind11/gil-inl.h
     include/pybind11/gil.h
     include/pybind11/gil_safe_call_once.h
     include/pybind11/gil_simple.h
@@ -240,7 +268,9 @@ set(PYBIND11_HEADERS
     include/pybind11/native_enum.h
     include/pybind11/numpy.h
     include/pybind11/operators.h
+    include/pybind11/pybind11-inl.h
     include/pybind11/pybind11.h
+    include/pybind11/pytypes-inl.h
     include/pybind11/pytypes.h
     include/pybind11/subinterpreter.h
     include/pybind11/stl.h
@@ -271,6 +301,11 @@ if(PYBIND11_MASTER_PROJECT)
 endif()
 
 list(TRANSFORM PYBIND11_HEADERS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+
+# Library sources for the opt-in precompiled mode (pybind11_precompile()).
+set(pybind11_SRC_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    CACHE INTERNAL "Directory containing the pybind11 library sources")
 
 # Cache variable so this can be used in parent projects
 set(pybind11_INCLUDE_DIR
@@ -307,6 +342,18 @@ if(NOT TARGET pybind11_headers)
     target_compile_definitions(
       pybind11_headers INTERFACE "PYBIND11_INTERNALS_VERSION=${PYBIND11_INTERNALS_VERSION}")
   endif()
+  if(PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION)
+    target_compile_definitions(pybind11_headers
+                               INTERFACE PYBIND11_DISABLE_HANDLE_TYPE_NAME_DEFAULT_IMPLEMENTATION)
+  endif()
+  if(PYBIND11_SIMPLE_GIL_MANAGEMENT)
+    target_compile_definitions(pybind11_headers INTERFACE PYBIND11_SIMPLE_GIL_MANAGEMENT)
+  endif()
+  if(PYBIND11_TYPE_CREATION_VIA_SPEC)
+    target_compile_definitions(pybind11_headers INTERFACE PYBIND11_TYPE_CREATION_VIA_SPEC=1)
+  elseif(NOT "${PYBIND11_TYPE_CREATION_VIA_SPEC}" STREQUAL "")
+    target_compile_definitions(pybind11_headers INTERFACE PYBIND11_TYPE_CREATION_VIA_SPEC=0)
+  endif()
 else()
   # It is invalid to install a target twice, too.
   set(PYBIND11_INSTALL OFF)
@@ -331,6 +378,8 @@ if(PYBIND11_INSTALL)
     install(DIRECTORY ${pybind11_INCLUDE_DIR}/pybind11 DESTINATION "${SKBUILD_HEADERS_DIR}")
   endif()
   install(DIRECTORY ${pybind11_INCLUDE_DIR}/pybind11 DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  set(pybind11_install_srcdir "${CMAKE_INSTALL_DATAROOTDIR}/pybind11/src")
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/ DESTINATION "${pybind11_install_srcdir}")
   set(PYBIND11_CMAKECONFIG_INSTALL_DIR
       "${CMAKE_INSTALL_DATAROOTDIR}/cmake/${PROJECT_NAME}"
       CACHE STRING "install path for pybind11Config.cmake")
@@ -339,6 +388,11 @@ if(PYBIND11_INSTALL)
     set(pybind11_INCLUDEDIR "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
   else()
     set(pybind11_INCLUDEDIR "\$\{PACKAGE_PREFIX_DIR\}/${CMAKE_INSTALL_INCLUDEDIR}")
+  endif()
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_DATAROOTDIR}")
+    set(pybind11_SRCDIR "${pybind11_install_srcdir}")
+  else()
+    set(pybind11_SRCDIR "\$\{PACKAGE_PREFIX_DIR\}/${pybind11_install_srcdir}")
   endif()
 
   configure_package_config_file(
@@ -358,6 +412,7 @@ if(PYBIND11_INSTALL)
           tools/pybind11Common.cmake
           tools/pybind11Tools.cmake
           tools/pybind11NewTools.cmake
+          tools/pybind11CompatTools.cmake
           tools/pybind11GuessPythonExtSuffix.cmake
     DESTINATION ${PYBIND11_CMAKECONFIG_INSTALL_DIR})
 
@@ -377,20 +432,18 @@ if(PYBIND11_INSTALL)
     if(IS_ABSOLUTE "${CMAKE_INSTALL_DATAROOTDIR}")
       set(prefix_for_pc_file "${CMAKE_INSTALL_PREFIX}")
     else()
-      set(pc_datarootdir "${CMAKE_INSTALL_DATAROOTDIR}")
-      if(CMAKE_VERSION VERSION_LESS 3.20)
-        set(prefix_for_pc_file "\${pcfiledir}/..")
-        while(pc_datarootdir)
-          get_filename_component(pc_datarootdir "${pc_datarootdir}" DIRECTORY)
-          string(APPEND prefix_for_pc_file "/..")
-        endwhile()
-      else()
-        cmake_path(RELATIVE_PATH CMAKE_INSTALL_PREFIX BASE_DIRECTORY CMAKE_INSTALL_DATAROOTDIR
-                   OUTPUT_VARIABLE prefix_for_pc_file)
-      endif()
+      # Relative path from the pkgconfig install directory back to the prefix.
+      # Use the actual prefix because the data directory can be a sibling of it.
+      get_filename_component(pc_install_prefix "${CMAKE_INSTALL_PREFIX}" ABSOLUTE)
+      get_filename_component(pc_install_dir "${CMAKE_INSTALL_DATAROOTDIR}/pkgconfig" ABSOLUTE
+                             BASE_DIR "${pc_install_prefix}")
+      file(RELATIVE_PATH prefix_for_pc_file "${pc_install_dir}" "${pc_install_prefix}")
+      string(REGEX REPLACE "/+$" "" prefix_for_pc_file "${prefix_for_pc_file}")
+      set(prefix_for_pc_file "\${pcfiledir}/${prefix_for_pc_file}")
     endif()
   endif()
   join_paths(includedir_for_pc_file "\${prefix}" "${CMAKE_INSTALL_INCLUDEDIR}")
+  join_paths(srcdir_for_pc_file "\${prefix}" "${pybind11_install_srcdir}")
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/tools/pybind11.pc.in"
                  "${CMAKE_CURRENT_BINARY_DIR}/pybind11.pc" @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/pybind11.pc"

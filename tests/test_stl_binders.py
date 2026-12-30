@@ -69,6 +69,48 @@ def test_vector_int():
     assert len(v_int2) == 0
 
 
+@pytest.mark.parametrize("method", ["__len__", "__length_hint__"])
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_vector_int_length_hint_exception(method, error_type):
+    error = error_type("length failed")
+
+    class Iterable:
+        def __iter__(self):
+            return iter([3, 4])
+
+    def raise_error(_self):
+        raise error
+
+    setattr(Iterable, method, raise_error)
+
+    with pytest.raises(error_type) as excinfo:
+        m.VectorInt(Iterable())
+    assert excinfo.value is error
+
+    vector = m.VectorInt([1, 2])
+    with pytest.raises(error_type) as excinfo:
+        vector.extend(Iterable())
+    assert excinfo.value is error
+    assert list(vector) == [1, 2]
+
+
+def test_vector_int_without_length_hint():
+    class Iterator:
+        def __init__(self):
+            self.values = iter([1, 2])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self.values)
+
+    vector = m.VectorInt(Iterator())
+    assert list(vector) == [1, 2]
+    vector.extend(Iterator())
+    assert list(vector) == [1, 2, 1, 2]
+
+
 @pytest.mark.parametrize(
     "s",
     [
@@ -140,6 +182,14 @@ def test_vector_buffer_numpy():
     v = m.VectorInt(a[:, 1])
     assert len(v) == 3
     assert v[2] == 10
+
+    # Zero stride: every element is backed by the same item.
+    v = m.VectorInt(np.broadcast_to(np.array(7, dtype=np.uintc), (3,)))
+    assert list(v) == [7, 7, 7]
+
+    # Negative stride.
+    v = m.VectorInt(a[0, ::-1])
+    assert list(v) == [4, 3, 2, 1]
 
     v = m.get_vectorstruct()
     assert v[0].x == 5
@@ -441,6 +491,35 @@ def test_user_vector_like():
     vec.append(2)
     assert vec[0] == 2
     assert len(vec) == 1
+    assert vec.count(2) == 1
+    assert 2 in vec
+    assert "__contains__" in type(vec).__dict__
+    assert (vec == m.UserVectorLike()) == (True, False)
+    assert (vec != m.UserVectorLike()) == (False, True)
+    vec.remove(2)
+    assert len(vec) == 0
+
+
+def test_user_vector_like_as_element():
+    vec = m.VectorUserVectorLike([m.UserVectorLike([2])])
+    assert list(vec[0]) == [2]
+    assert not hasattr(vec, "count")
+
+
+@pytest.mark.parametrize(
+    ("vector", "element"),
+    [
+        (m.VectorElementwiseEq, m.ElementwiseEq),
+        (m.VectorElementwiseEqContainer, m.ElementwiseEqContainer),
+    ],
+)
+def test_vector_non_bool_eq(vector, element):
+    vec = vector()
+    vec.append(element(1))
+    assert vec[0].value == 1
+    assert not hasattr(vec, "count")
+    assert not hasattr(vec, "remove")
+    assert "__contains__" not in type(vec).__dict__
 
 
 def test_user_like_map():

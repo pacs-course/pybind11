@@ -1,6 +1,7 @@
 #include <pybind11/critical_section.h>
 #include <pybind11/embed.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl_bind.h>
 
 // Silence MSVC C++17 deprecation warning from Catch regarding std::uncaught_exceptions (up to
 // catch 2.0.1; this should be fixed in the next catch release after 2.0.1).
@@ -17,6 +18,122 @@ PYBIND11_WARNING_DISABLE_MSVC(4996)
 
 namespace py = pybind11;
 using namespace py::literals;
+
+struct ImplicitReturnItem {
+    explicit ImplicitReturnItem(int value) : value(value) {}
+    int value;
+};
+struct ImplicitReturnValues : std::vector<std::shared_ptr<ImplicitReturnItem>> {
+    using std::vector<std::shared_ptr<ImplicitReturnItem>>::vector;
+    static int instances;
+    struct Counter {
+        Counter() { ++instances; }
+        Counter(const Counter &) { ++instances; }
+        ~Counter() { --instances; }
+    } counter;
+};
+int ImplicitReturnValues::instances = 0;
+PYBIND11_MAKE_OPAQUE(ImplicitReturnValues)
+
+struct ImplicitReturnProvider {
+    virtual ~ImplicitReturnProvider() = default;
+    virtual ImplicitReturnValues values() = 0;
+    virtual const ImplicitReturnValues &reference() = 0;
+    virtual ImplicitReturnValues *pointer() = 0;
+#ifdef PYBIND11_HAS_STRING_VIEW
+    virtual std::u16string_view view() = 0;
+#endif
+};
+
+struct PyImplicitReturnProvider : ImplicitReturnProvider {
+    ImplicitReturnValues values() override {
+        PYBIND11_OVERRIDE_PURE(ImplicitReturnValues, ImplicitReturnProvider, values, );
+    }
+    const ImplicitReturnValues &reference() override {
+        PYBIND11_OVERRIDE_PURE(const ImplicitReturnValues &, ImplicitReturnProvider, reference, );
+    }
+    ImplicitReturnValues *pointer() override {
+        PYBIND11_OVERRIDE_PURE(ImplicitReturnValues *, ImplicitReturnProvider, pointer, );
+    }
+#ifdef PYBIND11_HAS_STRING_VIEW
+    std::u16string_view view() override {
+        PYBIND11_OVERRIDE_PURE(std::u16string_view, ImplicitReturnProvider, view, );
+    }
+#endif
+};
+
+PYBIND11_EMBEDDED_MODULE(implicit_return_module, m, py::multiple_interpreters::not_supported()) {
+    py::class_<ImplicitReturnItem, std::shared_ptr<ImplicitReturnItem>>(m, "Item").def(
+        py::init<int>());
+    py::bind_vector<ImplicitReturnValues>(m, "Values");
+    py::implicitly_convertible<py::list, ImplicitReturnValues>();
+    py::class_<ImplicitReturnProvider, PyImplicitReturnProvider>(m, "Provider").def(py::init<>());
+}
+
+TEST_CASE("Implicit conversions in native trampoline returns") {
+    py::dict locals;
+    py::exec(R"(
+        from implicit_return_module import Item, Provider
+        class PythonProvider(Provider):
+            def __init__(self):
+                super().__init__()
+                self.result = [Item(17), Item(-4), Item(99)]
+                self.fresh = False
+            def values(self):
+                return list(self.result) if self.fresh else self.result
+            def reference(self):
+                return self.result
+            def pointer(self):
+                return self.result
+            def view(self):
+                return "hello"
+        provider = PythonProvider()
+    )",
+             locals);
+    py::object provider = locals["provider"];
+    auto *cpp_provider = provider.cast<ImplicitReturnProvider *>();
+
+    SECTION("Copy from a retained Python return value") { provider.attr("fresh") = false; }
+    SECTION("Move from a temporary Python return value") { provider.attr("fresh") = true; }
+
+    REQUIRE(ImplicitReturnValues::instances == 0);
+    // An enclosing bound call already owns its conversion temporaries. They must
+    // not be destroyed earlier by a nested return-conversion frame.
+    auto bound_call = py::cpp_function([&]() {
+        auto result = cpp_provider->values();
+        return ImplicitReturnValues::instances;
+    });
+    REQUIRE(bound_call().cast<int>() == 2);
+    REQUIRE(ImplicitReturnValues::instances == 0);
+
+    // A short-lived return-conversion frame cannot support a borrowed result.
+    REQUIRE_THROWS_AS(cpp_provider->reference(), py::cast_error);
+    REQUIRE_THROWS_AS(cpp_provider->pointer(), py::cast_error);
+#ifdef PYBIND11_HAS_STRING_VIEW
+    REQUIRE_THROWS_AS(cpp_provider->view(), py::cast_error);
+#endif
+
+    // Calling from native C++ is essential: a bound function would already provide
+    // a loader frame and hide the missing life support during return conversion.
+    for (int i = 0; i < 3; ++i) {
+        auto result = cpp_provider->values();
+        REQUIRE(ImplicitReturnValues::instances == 1);
+        REQUIRE(result.size() == 3);
+        REQUIRE(result[0]->value == 17);
+        REQUIRE(result[1]->value == -4);
+        REQUIRE(result[2]->value == 99);
+    }
+    REQUIRE_THROWS_AS(cpp_provider->reference(), py::cast_error);
+
+    auto retained = cpp_provider->values();
+    provider.attr("result").attr("clear")();
+    REQUIRE(retained[0]->value == 17);
+    REQUIRE(retained[1]->value == -4);
+    REQUIRE(retained[2]->value == 99);
+
+    provider.attr("result") = py::make_tuple("invalid");
+    REQUIRE_THROWS_AS(cpp_provider->values(), py::cast_error);
+}
 
 size_t get_sys_path_size() {
     auto sys_path = py::module::import("sys").attr("path");
@@ -95,6 +212,15 @@ PYBIND11_EMBEDDED_MODULE(enum_module, m, py::multiple_interpreters::per_interpre
         .value("value2", SomeEnum::value2);
 }
 
+class SomeCppException : public std::runtime_error { // Added for gh-6159
+    using std::runtime_error::runtime_error;
+};
+
+PYBIND11_EMBEDDED_MODULE(exception_module, m, py::multiple_interpreters::per_interpreter_gil()) {
+    py::register_exception<SomeCppException>(m, "SomeCppException");
+    m.def("raise_it", []() { throw SomeCppException("C++ Error"); });
+}
+
 PYBIND11_EMBEDDED_MODULE(throw_exception, , py::multiple_interpreters::not_supported()) {
     throw std::runtime_error("C++ Error");
 }
@@ -102,6 +228,16 @@ PYBIND11_EMBEDDED_MODULE(throw_exception, , py::multiple_interpreters::not_suppo
 PYBIND11_EMBEDDED_MODULE(throw_error_already_set, , py::multiple_interpreters::not_supported()) {
     auto d = py::dict();
     d["missing"].cast<py::object>();
+}
+
+static int internals_init_module_executions = 0;
+
+PYBIND11_EMBEDDED_MODULE(internals_init_module,
+                         m,
+                         py::mod_gil_not_used(),
+                         py::multiple_interpreters::per_interpreter_gil()) {
+    ++internals_init_module_executions;
+    m.def("answer", []() { return 42; });
 }
 
 TEST_CASE("PYTHONPATH is used to update sys.path") {
@@ -293,7 +429,38 @@ TEST_CASE("Add program dir to path using PyConfig") {
     py::initialize_interpreter();
 }
 
-TEST_CASE("Restart the interpreter") {
+TEST_CASE("Internals are initialized when a module executes", "[internals_init]") {
+    // Use a fresh interpreter so that another module cannot have populated its internals.
+    py::finalize_interpreter();
+    py::initialize_interpreter();
+    internals_init_module_executions = 0;
+    REQUIRE_FALSE(has_state_dict_internals_obj());
+    REQUIRE(py::detail::get_local_internals_capsule() == nullptr);
+
+    auto *definition = PyInit_internals_init_module();
+    REQUIRE(definition != nullptr);
+    REQUIRE_FALSE(has_state_dict_internals_obj());
+    REQUIRE(py::detail::get_local_internals_capsule() == nullptr);
+
+    auto spec = py::module_::import("importlib.util")
+                    .attr("spec_from_loader")("internals_init_module", py::none());
+    auto *module_def = reinterpret_cast<PyModuleDef *>(definition);
+    auto module
+        = py::reinterpret_steal<py::module_>(PyModule_FromDefAndSpec(module_def, spec.ptr()));
+    REQUIRE(module);
+    module.attr("__spec__") = spec;
+    REQUIRE_FALSE(has_state_dict_internals_obj());
+    REQUIRE(py::detail::get_local_internals_capsule() == nullptr);
+    REQUIRE(internals_init_module_executions == 0);
+
+    REQUIRE(PyModule_ExecDef(module.ptr(), module_def) == 0);
+    REQUIRE(has_state_dict_internals_obj());
+    REQUIRE(py::detail::get_local_internals_capsule() != nullptr);
+    REQUIRE(internals_init_module_executions == 1);
+    REQUIRE(module.attr("answer")().cast<int>() == 42);
+}
+
+TEST_CASE("Restart the interpreter", "[internals_init]") {
     // Verify pre-restart state.
     REQUIRE(py::module_::import("widget_module").attr("add")(1, 2).cast<int>() == 3);
     REQUIRE(has_state_dict_internals_obj());
@@ -319,6 +486,8 @@ TEST_CASE("Restart the interpreter") {
     REQUIRE(get_details_as_uintptr() != 0);
     REQUIRE(get_details_as_uintptr()
             == py::module_::import("external_module").attr("internals_at")().cast<uintptr_t>());
+    REQUIRE(py::module_::import("external_module").attr("A")(321).attr("value").cast<int>()
+            == 321);
 
     // Make sure that an interpreter with no get_internals() created until finalize still gets the
     // internals destroyed
@@ -360,15 +529,91 @@ TEST_CASE("Enum module survives restart") { // Added in PR #6015
     PYBIND11_CATCH2_SKIP_IF(PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 12,
                             "Pre-existing crash in enum cleanup during finalize on Python 3.12");
 
-    auto enum_mod = py::module_::import("enum_module");
-    REQUIRE(enum_mod.attr("SomeEnum").attr("value1").attr("name").cast<std::string>() == "value1");
+    {
+        // Scoped so that no reference to the old interpreter's module survives the restart.
+        auto enum_mod = py::module_::import("enum_module");
+        REQUIRE(enum_mod.attr("SomeEnum").attr("value1").attr("name").cast<std::string>()
+                == "value1");
+    }
 
     py::finalize_interpreter();
     py::initialize_interpreter();
 
-    enum_mod = py::module_::import("enum_module");
+    auto enum_mod = py::module_::import("enum_module");
     REQUIRE(enum_mod.attr("SomeEnum").attr("value2").attr("name").cast<std::string>() == "value2");
 }
+
+#ifdef PYBIND11_HAS_SUBINTERPRETER_SUPPORT
+// Added for gh-6159: the per-interpreter storage is destroyed with the interpreter, therefore the
+// fast-path cache in `gil_safe_call_once_and_store` must be reset, too.
+PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<py::object> restart_test_storage;
+static int restart_test_call_count = 0;
+
+TEST_CASE("gil_safe_call_once_and_store survives restart") { // Added for gh-6159
+    auto import_sys_modules = []() {
+        restart_test_call_count++;
+        return py::module_::import("sys").attr("modules");
+    };
+
+    auto &first = restart_test_storage.call_once_and_store_result(import_sys_modules).get_stored();
+    REQUIRE(restart_test_call_count == 1);
+    REQUIRE(first.ptr() == py::module_::import("sys").attr("modules").ptr());
+
+    py::finalize_interpreter();
+    py::initialize_interpreter();
+
+    auto &second
+        = restart_test_storage.call_once_and_store_result(import_sys_modules).get_stored();
+    // The stored value belongs to the finalized interpreter, therefore it must be stored again.
+    REQUIRE(restart_test_call_count == 2);
+    REQUIRE(second.ptr() == py::module_::import("sys").attr("modules").ptr());
+}
+
+TEST_CASE("Exception module survives restart") { // Added for gh-6159
+    // Regression test for item 3 of gh-6159: `py::register_exception` stores the Python exception
+    // type in a `gil_safe_call_once_and_store`. Without the fix, the stale cache made the second
+    // import a no-op, and the module had no `SomeCppException` attribute (use after free).
+    {
+        // Scoped: the reference must not outlive the interpreter which owns it.
+        auto exc_mod = py::module_::import("exception_module");
+        REQUIRE(py::hasattr(exc_mod, "SomeCppException"));
+        REQUIRE_THROWS_WITH(exc_mod.attr("raise_it")(), "SomeCppException: C++ Error");
+    }
+
+    py::finalize_interpreter();
+    py::initialize_interpreter();
+
+    auto exc_mod = py::module_::import("exception_module");
+    REQUIRE(py::hasattr(exc_mod, "SomeCppException"));
+    REQUIRE_THROWS_WITH(exc_mod.attr("raise_it")(), "SomeCppException: C++ Error");
+}
+
+// A callback which runs during finalization can use the helper after the interpreter destroyed
+// its stored value. The value which that call stores is never destroyed, therefore it must not
+// go into the fast-path cache.
+PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<int> late_call_storage;
+static int late_call_count = 0;
+static int count_late_call() { return ++late_call_count; }
+
+TEST_CASE("gil_safe_call_once_and_store late call during finalization") {
+    auto late_call = [](int &) { late_call_storage.call_once_and_store_result(count_late_call); };
+
+    REQUIRE(late_call_storage.call_once_and_store_result(count_late_call, late_call).get_stored()
+            == 1);
+
+    py::finalize_interpreter();
+    REQUIRE(late_call_count == 2);
+    py::initialize_interpreter();
+
+    REQUIRE(late_call_storage.call_once_and_store_result(count_late_call).get_stored() == 3);
+}
+
+TEST_CASE("gil_safe_call_once_and_store get_stored without a stored value") {
+    PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<py::object> storage;
+    // No `call_once_and_store_result()` call: there is no value to return a reference to.
+    REQUIRE_THROWS_WITH(storage.get_stored(), Catch::Contains("no stored value"));
+}
+#endif
 
 TEST_CASE("Execution frame") {
     // When the interpreter is embedded, there is no execution frame, but `py::exec`
@@ -387,25 +632,12 @@ TEST_CASE("Threads") {
 
     {
         py::gil_scoped_release gil_release{};
-#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030E0000
-        std::mutex mutex;
-#endif
-
         auto threads = std::vector<std::thread>();
         for (auto i = 0; i < num_threads; ++i) {
             threads.emplace_back([&]() {
                 py::gil_scoped_acquire gil{};
 #ifdef Py_GIL_DISABLED
-#    if PY_VERSION_HEX < 0x030E0000
-                // This will not run with the GIL, so it won't deadlock. That's
-                // because of how we run our tests. Be more careful of
-                // deadlocks if the "free-threaded" GIL could be enabled (at
-                // runtime).
-                std::lock_guard<std::mutex> lock(mutex);
-#    else
-                // CPython's thread-safe API in no-GIL mode.
                 py::scoped_critical_section lock(locals);
-#    endif
 #endif
                 locals["count"] = locals["count"].cast<int>() + 1;
             });

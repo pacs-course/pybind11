@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 
 import pytest
 
@@ -117,6 +118,13 @@ def test_format_descriptors():
     ]
 
 
+def test_const_members():
+    assert m.const_double_format() == "d"
+    assert m.register_const_members_dtype() == np.dtype(
+        {"names": ["x", "y"], "formats": ["f8", "f8"], "offsets": [0, 8]}
+    )
+
+
 def test_dtype(simple_dtype):
     from sys import byteorder
 
@@ -203,6 +211,39 @@ def test_dtype(simple_dtype):
     assert (m.test_dtype_switch(arr.astype("single")) == arr + 1).all()
     assert (m.test_dtype_switch(arr.astype("double")) == arr + 1).all()
     assert (m.test_dtype_switch(arr.astype("longdouble")) == arr + 1).all()
+
+
+def test_half_dtype():
+    assert m.half_dtype_num() == np.dtype("float16").num
+
+    result = m.half_roundtrip(np.array([1.5, 2.25, -3.0], dtype=np.float16))
+    assert result.dtype == np.float16
+
+
+def test_templated_dtype():
+    """A type spelled with a comma needs PYBIND11_TYPE here."""
+    plain, renamed = m.templated_dtypes()
+    assert plain == np.dtype([("a", "i4"), ("b", "f4")])
+    assert renamed == np.dtype([("x", "i2"), ("y", "u2")])
+
+
+def test_direct_field_descriptor():
+    assert m.direct_field_descriptors() == [
+        "uint_",
+        "flt",
+        "b",
+        "name_from_a_temporary_string",
+        "name_from_c_string_wrapper",
+    ]
+
+
+def test_register_numpy_dtype():
+    arr = m.create_layout_wrappers(3)
+    assert arr.dtype == np.dtype([("count", "i8"), ("value", "f8")])
+    assert arr["count"].tolist() == [0, 1, 2]
+    assert arr["value"].tolist() == [0.0, 0.5, 1.0]
+    assert m.sum_layout_wrappers(arr) == 1.5
+    assert m.sum_layout_wrappers(arr[::2]) == 1.0
 
 
 def test_recarray(simple_dtype, packed_dtype):
@@ -397,6 +438,34 @@ def test_scalar_conversion():
                 assert "incompatible function arguments" in str(excinfo.value)
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="__buffer__ requires Python 3.12"
+)
+def test_scalar_subclass_buffer_override(simple_dtype):
+    """Conversion reads the scalar's own storage without invoking subclass buffer hooks."""
+    arr = np.array([(False, 2, 0.0, 0.0)], dtype=simple_dtype)
+    other = np.array([(False, 7, 0.0, 0.0)], dtype=simple_dtype).tobytes()
+    calls = []
+
+    class Scalar(np.void):
+        def __buffer__(self, flags):
+            calls.append("acquire")
+            return memoryview(other)
+
+        def __release_buffer__(self, view):
+            calls.append("release")
+
+    scalar = arr[0].view(np.dtype((Scalar, simple_dtype)))
+    assert isinstance(scalar, Scalar)
+    with memoryview(scalar) as view:
+        if bytes(view) != other:
+            pytest.skip("__buffer__ override is not honored")  # GraalPy
+    assert calls == ["acquire", "release"]
+    calls.clear()
+    assert m.f_simple(scalar) == 20
+    assert calls == []
+
+
 def test_vectorize():
     n = 3
     array = m.create_rec_simple(n)
@@ -456,7 +525,9 @@ def test_register_dtype():
 def test_str_leak():
     from sys import getrefcount
 
-    fmt = "f4"
+    # Build at runtime: a literal "f4" is interned, so unrelated objects releasing
+    # it between the two getrefcount calls would change the count.
+    fmt = "".join(["f", "4"])
     pytest.gc_collect()
     start = getrefcount(fmt)
     d = m.dtype_wrapper(fmt)

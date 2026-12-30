@@ -25,14 +25,14 @@ repos:
 
 # Clang format the codebase automatically
 - repo: https://github.com/pre-commit/mirrors-clang-format
-  rev: "v22.1.8"
+  rev: "v23.1.5"
   hooks:
   - id: clang-format
     types_or: [c++, c, cuda]
 
 # Ruff, the Python auto-correcting linter/formatter written in Rust
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.16.1
+  rev: v0.17.6
   hooks:
   - id: ruff-check
     args: ["--fix", "--show-fixes"]
@@ -40,7 +40,7 @@ repos:
 
 # Check static types with mypy
 - repo: https://github.com/pre-commit/mirrors-mypy
-  rev: "v2.3.0"
+  rev: "v2.4.1"
   hooks:
   - id: mypy
     args: []
@@ -80,7 +80,7 @@ repos:
 
 # Also code format the docs
 - repo: https://github.com/adamchainz/blacken-docs
-  rev: "1.20.0"
+  rev: "1.21.0"
   hooks:
   - id: blacken-docs
     additional_dependencies:
@@ -95,7 +95,7 @@ repos:
 
 # Avoid directional quotes
 - repo: https://github.com/sirosen/texthooks
-  rev: "0.7.1"
+  rev: "1.0.0"
   hooks:
   - id: fix-ligatures
   - id: fix-smartquotes
@@ -122,14 +122,14 @@ repos:
 # Use mirror because pre-commit autoupdate confuses tags in the upstream repo.
 # See https://github.com/crate-ci/typos/issues/390
 - repo: https://github.com/adhtruong/mirrors-typos
-  rev: "v1.48.0"
+  rev: "v1.53.0"
   hooks:
   - id: typos
     args: []
 
 # Check for common shell mistakes
 - repo: https://github.com/shellcheck-py/shellcheck-py
-  rev: "v0.11.0.1"
+  rev: "v0.11.0.1-1"
   hooks:
   - id: shellcheck
 
@@ -141,17 +141,31 @@ repos:
     language: pygrep
     entry: PyBind|\bNumpy\b|Cmake|CCache|PyTest
     exclude: ^\.pre-commit-config.yaml$
+  - id: check-inl-headers
+    name: Check -inl.h files for the precompiled mode
+    language: python
+    entry: python tools/check_inl_headers.py
+    files: -inl\.h$
 
 # PyLint has native support - not always usable, but works for us
 - repo: https://github.com/PyCQA/pylint
-  rev: "v4.0.6"
+  rev: "v4.2.0b1"
   hooks:
   - id: pylint
     files: ^pybind11
 
+# Lazy imports (PEP 810 / flake8-lazy): defer module-level imports that are
+# only used inside functions.
+- repo: https://github.com/henryiii/flake8-lazy
+  rev: v1.0.0
+  hooks:
+  - id: flake8-lazy
+    args: [--apply=set]
+    files: ^pybind11/
+
 # Check schemas on some of our YAML files
 - repo: https://github.com/python-jsonschema/check-jsonschema
-  rev: 0.37.4
+  rev: 0.40.0
   hooks:
   - id: check-readthedocs
   - id: check-github-workflows

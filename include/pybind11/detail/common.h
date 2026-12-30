@@ -14,20 +14,72 @@
 #    error "PYTHON < 3.9 IS UNSUPPORTED. pybind11 v3.0 was the last to support Python 3.8."
 #endif
 
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030E00C1
+#    error "FREE-THREADED PYTHON < 3.14.0rc1 IS UNSUPPORTED. Use pybind11 v3.1 for Python 3.13t."
+#endif
+
+// Python stable ABI (PEP 384) support. Requires CPython 3.12+ (PyType_FromMetaclass) and a
+// matching Py_LIMITED_API value. See docs/advanced/stable_abi.rst for the feature matrix.
+#if defined(Py_LIMITED_API)
+#    if defined(PYPY_VERSION) || defined(GRAALVM_PYTHON)
+#        error "Py_LIMITED_API is only supported with CPython."
+#    endif
+#    if PY_VERSION_HEX < 0x030C0000 || Py_LIMITED_API + 0 < 0x030C0000
+#        error                                                                                    \
+            "pybind11 requires Py_LIMITED_API >= 0x030C0000 and CPython >= 3.12 for the stable ABI."
+#    endif
+#    if defined(Py_GIL_DISABLED)
+#        if Py_LIMITED_API + 0 < 0x030F0000 || !defined(_Py_OPAQUE_PYOBJECT)
+#            error "The free-threaded stable ABI (abi3t) needs Py_LIMITED_API >= 0x030F0000."
+#        endif
+// PEP 803: PyObject and PyModuleDef are incomplete types; see docs/advanced/stable_abi.rst.
+#        define PYBIND11_OPAQUE_PYOBJECT
+#    endif
+#    if !defined(PYBIND11_SIMPLE_GIL_MANAGEMENT)
+#        define PYBIND11_SIMPLE_GIL_MANAGEMENT // gil.h reads thread-state internals
+#    endif
+// The only type-creation path without struct access.
+#    if !defined(PYBIND11_TYPE_CREATION_VIA_SPEC)
+#        define PYBIND11_TYPE_CREATION_VIA_SPEC 1
+#    elif !PYBIND11_TYPE_CREATION_VIA_SPEC
+#        error                                                                                    \
+            "The legacy type-creation path (PYBIND11_TYPE_CREATION_VIA_SPEC=0) needs struct access."
+#    endif
+#    if !defined(PYBIND11_HAS_SUBINTERPRETER_SUPPORT)
+#        define PYBIND11_HAS_SUBINTERPRETER_SUPPORT 0 // reads thread/interpreter state fields
+#    elif PYBIND11_HAS_SUBINTERPRETER_SUPPORT
+#        error "Subinterpreter support is not available under Py_LIMITED_API."
+#    endif
+// The C API version the build may use: the limited API target, not the headers' version.
+#    define PYBIND11_API_VERSION_HEX Py_LIMITED_API
+#else
+#    define PYBIND11_API_VERSION_HEX PY_VERSION_HEX
+#endif
+
+// Heap types declare their extra data as PEP 697 type data when PyObject is opaque: a negative
+// PyType_Spec::basicsize and member offsets relative to that data.
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+#    define PYBIND11_TYPE_DATA_SIZE(T) (-static_cast<int>(sizeof(T)))
+#    define PYBIND11_MEMBER_OFFSET_FLAGS Py_RELATIVE_OFFSET
+#else
+#    define PYBIND11_TYPE_DATA_SIZE(T) (static_cast<int>(sizeof(T)))
+#    define PYBIND11_MEMBER_OFFSET_FLAGS 0
+#endif
+
 // Similar to Python's convention: https://docs.python.org/3/c-api/apiabiversion.html
 // See also: https://github.com/python/cpython/blob/HEAD/Include/patchlevel.h
 /* -- start version constants -- */
 #define PYBIND11_VERSION_MAJOR 3
-#define PYBIND11_VERSION_MINOR 1
+#define PYBIND11_VERSION_MINOR 2
 #define PYBIND11_VERSION_MICRO 0
 // ALPHA = 0xA, BETA = 0xB, GAMMA = 0xC (release candidate), FINAL = 0xF (stable release)
 // - The release level is set to "alpha" for development versions.
 //   Use 0xA0 (LEVEL=0xA, SERIAL=0) for development versions.
 // - For stable releases, set the serial to 0.
-#define PYBIND11_VERSION_RELEASE_LEVEL PY_RELEASE_LEVEL_FINAL
+#define PYBIND11_VERSION_RELEASE_LEVEL PY_RELEASE_LEVEL_ALPHA
 #define PYBIND11_VERSION_RELEASE_SERIAL 0
 // String version of (micro, release level, release serial), e.g.: 0a0, 0b1, 0rc1, 0
-#define PYBIND11_VERSION_PATCH 0
+#define PYBIND11_VERSION_PATCH 0a0
 /* -- end version constants -- */
 
 #if !defined(Py_PACK_FULL_VERSION)
@@ -160,11 +212,22 @@
 // In contrast, FORWARD DECLARATIONS should never use this macro:
 // https://stackoverflow.com/questions/9317473/forward-declaration-of-inline-functions
 #if defined(PYBIND11_NOINLINE_DISABLED) // Option for maximum portability and experimentation.
-#    define PYBIND11_NOINLINE inline
+#    define PYBIND11_NOINLINE_ATTR
 #elif defined(_MSC_VER)
-#    define PYBIND11_NOINLINE __declspec(noinline) inline
+#    define PYBIND11_NOINLINE_ATTR __declspec(noinline)
 #else
-#    define PYBIND11_NOINLINE __attribute__((noinline)) inline
+#    define PYBIND11_NOINLINE_ATTR __attribute__((noinline))
+#endif
+#define PYBIND11_NOINLINE PYBIND11_NOINLINE_ATTR inline
+
+// PYBIND11_INLINE marks function definitions that live in a `-inl.h` file. It is `inline` in
+// the default header-only mode. Defining PYBIND11_PRECOMPILED makes it empty: the definitions
+// are then compiled once (into a static library linked into each extension module) and the
+// headers only provide declarations.
+#if defined(PYBIND11_PRECOMPILED)
+#    define PYBIND11_INLINE
+#else
+#    define PYBIND11_INLINE inline
 #endif
 
 #if defined(_MSC_VER)
@@ -203,11 +266,6 @@
 #    if defined(PYBIND11_CPP17) && __has_include(<optional>)
 #        define PYBIND11_HAS_OPTIONAL 1
 #    endif
-// std::experimental::optional (but not allowed in c++11 mode)
-#    if defined(PYBIND11_CPP14) && (__has_include(<experimental/optional>) && \
-                                 !__has_include(<optional>))
-#        define PYBIND11_HAS_EXP_OPTIONAL 1
-#    endif
 // std::variant
 #    if defined(PYBIND11_CPP17) && __has_include(<variant>)
 #        define PYBIND11_HAS_VARIANT 1
@@ -224,6 +282,36 @@
 
 #if (defined(PYPY_VERSION) || defined(GRAALVM_PYTHON)) && !defined(PYBIND11_SIMPLE_GIL_MANAGEMENT)
 #    define PYBIND11_SIMPLE_GIL_MANAGEMENT
+#endif
+
+// Create the pybind11 type objects (metaclass, static property, instance base and all bound
+// classes) through PyType_FromMetaclass() with PyType_Spec instead of filling in raw
+// PyHeapTypeObject fields. The default on CPython 3.12+ and the only path under the stable ABI;
+// define PYBIND11_TYPE_CREATION_VIA_SPEC=0 to opt out. `py::custom_type_setup()` and
+// metaclasses with a custom `tp_new` still use the legacy path. A user-defined
+// PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET also selects the legacy path: the spec path
+// uses Py_TPFLAGS_MANAGED_DICT, and all bound classes must share one `__dict__` layout.
+#if !defined(PYBIND11_TYPE_CREATION_VIA_SPEC)
+#    if PY_VERSION_HEX >= 0x030C0000 && !defined(PYPY_VERSION) && !defined(GRAALVM_PYTHON)        \
+        && !defined(PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET)
+#        define PYBIND11_TYPE_CREATION_VIA_SPEC 1
+#    else
+#        define PYBIND11_TYPE_CREATION_VIA_SPEC 0
+#    endif
+#elif PYBIND11_TYPE_CREATION_VIA_SPEC
+#    if PY_VERSION_HEX < 0x030C0000 || defined(PYPY_VERSION) || defined(GRAALVM_PYTHON)
+#        error "PYBIND11_TYPE_CREATION_VIA_SPEC requires CPython 3.12 or newer."
+#    endif
+#    if defined(PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET)
+#        error "PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET needs the legacy type creation path"
+#    endif
+#endif
+
+// Direct access to CPython object struct fields and type slots (tp_*, nb_*, ob_item, ...) is
+// available. Not on PyPy (cpyext emulates only part of the layouts) and not under the stable
+// ABI (the structs are opaque). Code that is gated off this falls back to the public API.
+#if !defined(PYPY_VERSION) && !defined(Py_LIMITED_API)
+#    define PYBIND11_HAS_DIRECT_STRUCT_ACCESS
 #endif
 
 #include <cstddef>
@@ -264,9 +352,10 @@
 #    define PYBIND11_HAS_SPAN 1
 #endif
 
-// See description of PR #4246:
+// See description of PR #4246. PyGILState_Check() is not part of the stable ABI.
 #if !defined(PYBIND11_NO_ASSERT_GIL_HELD_INCREF_DECREF) && !defined(NDEBUG)                       \
-    && !defined(PYPY_VERSION) && !defined(PYBIND11_ASSERT_GIL_HELD_INCREF_DECREF)
+    && !defined(PYPY_VERSION) && !defined(Py_LIMITED_API)                                         \
+    && !defined(PYBIND11_ASSERT_GIL_HELD_INCREF_DECREF)
 #    define PYBIND11_ASSERT_GIL_HELD_INCREF_DECREF
 #endif
 
@@ -328,9 +417,15 @@
 //               behavior.
 
 /// Compatibility macros for Python 2 / Python 3 versions TODO: remove
-#define PYBIND11_INSTANCE_METHOD_NEW(ptr, class_) PyInstanceMethod_New(ptr)
-#define PYBIND11_INSTANCE_METHOD_CHECK PyInstanceMethod_Check
-#define PYBIND11_INSTANCE_METHOD_GET_FUNCTION PyInstanceMethod_GET_FUNCTION
+#if !defined(Py_LIMITED_API)
+#    define PYBIND11_INSTANCE_METHOD_NEW(ptr, class_) PyInstanceMethod_New(ptr)
+#    define PYBIND11_INSTANCE_METHOD_CHECK PyInstanceMethod_Check
+#    define PYBIND11_INSTANCE_METHOD_GET_FUNCTION PyInstanceMethod_GET_FUNCTION
+#else // PyInstanceMethod_Type is not part of the stable ABI; see detail/class-inl.h
+#    define PYBIND11_INSTANCE_METHOD_NEW(ptr, class_) ::pybind11::detail::instancemethod_new(ptr)
+#    define PYBIND11_INSTANCE_METHOD_CHECK ::pybind11::detail::is_instancemethod
+#    define PYBIND11_INSTANCE_METHOD_GET_FUNCTION ::pybind11::detail::instancemethod_function
+#endif
 #define PYBIND11_BYTES_CHECK PyBytes_Check
 #define PYBIND11_BYTES_FROM_STRING PyBytes_FromString
 #define PYBIND11_BYTES_FROM_STRING_AND_SIZE PyBytes_FromStringAndSize
@@ -370,9 +465,15 @@
 #define PYBIND11_CONCAT(first, second) first##second
 #define PYBIND11_ENSURE_INTERNALS_READY                                                           \
     {                                                                                             \
-        pybind11::detail::get_internals_pp_manager().unref();                                     \
-        pybind11::detail::get_internals();                                                        \
+        pybind11::detail::ensure_internals();                                                     \
     }
+
+// PyPy has only the macro form.
+#if defined(PYPY_VERSION)
+#    define PYBIND11_PYCFUNCTION_GET_SELF(func) PyCFunction_GET_SELF(func)
+#else
+#    define PYBIND11_PYCFUNCTION_GET_SELF(func) PyCFunction_GetSelf(func)
+#endif
 
 #if !defined(GRAALVM_PYTHON)
 #    define PYBIND11_PYCFUNCTION_GET_DOC(func) ((func)->m_ml->ml_doc)
@@ -390,17 +491,7 @@
 
 #define PYBIND11_CHECK_PYTHON_VERSION                                                             \
     {                                                                                             \
-        const char *compiled_ver                                                                  \
-            = PYBIND11_TOSTRING(PY_MAJOR_VERSION) "." PYBIND11_TOSTRING(PY_MINOR_VERSION);        \
-        const char *runtime_ver = Py_GetVersion();                                                \
-        size_t len = std::strlen(compiled_ver);                                                   \
-        if (std::strncmp(runtime_ver, compiled_ver, len) != 0                                     \
-            || (runtime_ver[len] >= '0' && runtime_ver[len] <= '9')) {                            \
-            PyErr_Format(PyExc_ImportError,                                                       \
-                         "Python version mismatch: module was compiled for Python %s, "           \
-                         "but the interpreter version is incompatible: %s.",                      \
-                         compiled_ver,                                                            \
-                         runtime_ver);                                                            \
+        if (!::pybind11::detail::check_python_version()) {                                        \
             return nullptr;                                                                       \
         }                                                                                         \
     }
@@ -428,19 +519,27 @@
             return m.ptr();
         }
 \endrst */
-#define PYBIND11_PLUGIN(name)                                                                     \
-    PYBIND11_DEPRECATED("PYBIND11_PLUGIN is deprecated, use PYBIND11_MODULE")                     \
-    static PyObject *pybind11_init();                                                             \
-    PYBIND11_PLUGIN_IMPL(name) {                                                                  \
-        PYBIND11_CHECK_PYTHON_VERSION                                                             \
-        PYBIND11_ENSURE_INTERNALS_READY                                                           \
-        try {                                                                                     \
-            return pybind11_init();                                                               \
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+#    define PYBIND11_PLUGIN(name)                                                                 \
+        static_assert(false,                                                                      \
+                      "PYBIND11_PLUGIN is not available under abi3t, use PYBIND11_MODULE");       \
+        static PyObject *pybind11_init()
+#else
+#    define PYBIND11_PLUGIN(name)                                                                 \
+        PYBIND11_DEPRECATED("PYBIND11_PLUGIN is deprecated, use PYBIND11_MODULE")                 \
+        static PyObject *pybind11_init();                                                         \
+        PYBIND11_PLUGIN_IMPL(name) {                                                              \
+            PYBIND11_CHECK_PYTHON_VERSION                                                         \
+            PYBIND11_PRECOMPILED_CONFIG_GUARD                                                     \
+            PYBIND11_ENSURE_INTERNALS_READY                                                       \
+            try {                                                                                 \
+                return pybind11_init();                                                           \
+            }                                                                                     \
+            PYBIND11_CATCH_INIT_EXCEPTIONS                                                        \
+            return nullptr;                                                                       \
         }                                                                                         \
-        PYBIND11_CATCH_INIT_EXCEPTIONS                                                            \
-        return nullptr;                                                                           \
-    }                                                                                             \
-    PyObject *pybind11_init()
+        PyObject *pybind11_init()
+#endif
 
 // this push is for the next several macros
 PYBIND11_WARNING_PUSH
@@ -453,35 +552,55 @@ Note that this is run once for each (sub-)interpreter the module is imported int
 possibly concurrently.  The PyModuleDef is allowed to be static, but the PyObject* resulting from
 PyModuleDef_Init should be treated like any other PyObject (so not shared across interpreters).
  */
-#define PYBIND11_MODULE_PYINIT(name, ...)                                                         \
-    static int PYBIND11_CONCAT(pybind11_exec_, name)(PyObject *);                                 \
-    PYBIND11_PLUGIN_IMPL(name) {                                                                  \
-        PYBIND11_CHECK_PYTHON_VERSION                                                             \
-        try {                                                                                     \
-            pybind11::detail::ensure_internals();                                                 \
-            static ::pybind11::detail::slots_array mod_def_slots                                  \
-                = ::pybind11::detail::init_slots(&PYBIND11_CONCAT(pybind11_exec_, name),          \
-                                                 ##__VA_ARGS__);                                  \
-            static PyModuleDef def{/* m_base */ PyModuleDef_HEAD_INIT,                            \
-                                   /* m_name */ PYBIND11_TOSTRING(name),                          \
-                                   /* m_doc */ nullptr,                                           \
-                                   /* m_size */ 0,                                                \
-                                   /* m_methods */ nullptr,                                       \
-                                   /* m_slots */ mod_def_slots.data(),                            \
-                                   /* m_traverse */ nullptr,                                      \
-                                   /* m_clear */ nullptr,                                         \
-                                   /* m_free */ nullptr};                                         \
-            return PyModuleDef_Init(&def);                                                        \
-        }                                                                                         \
-        PYBIND11_CATCH_INIT_EXCEPTIONS                                                            \
-        return nullptr;                                                                           \
-    }
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+// PEP 793 export hook: PyModuleDef is an incomplete type, so the module is described by a static
+// PySlot array instead.
+#    define PYBIND11_MODULE_PYINIT(name, ...)                                                            \
+        static int PYBIND11_CONCAT(pybind11_exec_, name)(PyObject *);                                    \
+        extern "C" PYBIND11_MAYBE_UNUSED PYBIND11_EXPORT PySlot *PyModExport_##name(void);               \
+        extern "C" PYBIND11_EXPORT PySlot *PyModExport_##name(void) {                                    \
+            PYBIND11_CHECK_PYTHON_VERSION                                                                \
+            PYBIND11_PRECOMPILED_CONFIG_GUARD                                                            \
+            try {                                                                                        \
+                static ::pybind11::detail::export_slots_array mod_slots                                  \
+                    = ::pybind11::detail::init_export_slots(                                             \
+                        PYBIND11_TOSTRING(name), &PYBIND11_CONCAT(pybind11_exec_, name), ##__VA_ARGS__); \
+                return mod_slots.data();                                                                 \
+            }                                                                                            \
+            PYBIND11_CATCH_INIT_EXCEPTIONS                                                               \
+            return nullptr;                                                                              \
+        }
+#else
+#    define PYBIND11_MODULE_PYINIT(name, ...)                                                     \
+        static int PYBIND11_CONCAT(pybind11_exec_, name)(PyObject *);                             \
+        PYBIND11_PLUGIN_IMPL(name) {                                                              \
+            PYBIND11_CHECK_PYTHON_VERSION                                                         \
+            PYBIND11_PRECOMPILED_CONFIG_GUARD                                                     \
+            try {                                                                                 \
+                static ::pybind11::detail::slots_array mod_def_slots                              \
+                    = ::pybind11::detail::init_slots(                                             \
+                        &PYBIND11_CONCAT(pybind11_exec_, name), ##__VA_ARGS__);                   \
+                static PyModuleDef def{/* m_base */ PyModuleDef_HEAD_INIT,                        \
+                                       /* m_name */ PYBIND11_TOSTRING(name),                      \
+                                       /* m_doc */ nullptr,                                       \
+                                       /* m_size */ 0,                                            \
+                                       /* m_methods */ nullptr,                                   \
+                                       /* m_slots */ mod_def_slots.data(),                        \
+                                       /* m_traverse */ nullptr,                                  \
+                                       /* m_clear */ nullptr,                                     \
+                                       /* m_free */ nullptr};                                     \
+                return PyModuleDef_Init(&def);                                                    \
+            }                                                                                     \
+            PYBIND11_CATCH_INIT_EXCEPTIONS                                                        \
+            return nullptr;                                                                       \
+        }
+#endif
 
 #define PYBIND11_MODULE_EXEC(name, variable)                                                      \
     static void PYBIND11_CONCAT(pybind11_init_, name)(::pybind11::module_ &);                     \
     int PYBIND11_CONCAT(pybind11_exec_, name)(PyObject * pm) {                                    \
         try {                                                                                     \
-            pybind11::detail::ensure_internals();                                                 \
+            PYBIND11_ENSURE_INTERNALS_READY                                                       \
             auto m = pybind11::reinterpret_borrow<::pybind11::module_>(pm);                       \
             if (!pybind11::detail::get_cached_module(m.attr("__spec__").attr("name"))) {          \
                 PYBIND11_CONCAT(pybind11_init_, name)(m);                                         \
@@ -606,6 +725,9 @@ enum class return_value_policy : uint8_t {
 
 PYBIND11_NAMESPACE_BEGIN(detail)
 
+// Sets ImportError and returns false if the running interpreter is incompatible.
+bool check_python_version() noexcept;
+
 static constexpr int log2(size_t n, int k = 0) { return (n <= 1) ? k : log2(n >> 1, k + 1); }
 
 // Returns the size as a multiple of sizeof(void *), rounded up.
@@ -634,7 +756,9 @@ struct nonsimple_values_and_holders {
 
 /// The 'instance' type which needs to be standard layout (need to be able to use 'offsetof')
 struct instance {
+#if !defined(PYBIND11_OPAQUE_PYOBJECT)
     PyObject_HEAD
+#endif
     /// Storage for pointers and holder; see simple_layout, below, for a description
     union {
         void *simple_value_holder[1 + instance_simple_holder_in_ptrs()];
@@ -676,10 +800,31 @@ struct instance {
     bool has_patients : 1;
     /// If true, this Python object needs to be kept alive for the lifetime of the C++ value.
     bool is_alias : 1;
+    /// If true, this instance is being dispatched through a constructor chain containing a
+    /// deprecated old-style placement-new `__init__`/`__setstate__`. Such chains retain the
+    /// historical ability to lazily allocate C++ value storage. This is an instance-wide
+    /// compatibility marker, not per-value construction state or a synchronization mechanism.
+    /// Its intentionally retained safety limitations are documented under
+    /// `old_style_placement_new` in `docs/upgrade.rst` and referenced from
+    /// `docs/advanced/classes.rst`.
+    bool old_style_init_active : 1;
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+    /// Weak reference used by the instance registry: the limited API has no PyUnstable_TryIncRef.
+    PyObject *registry_weakref;
+#endif
+#if defined(Py_LIMITED_API)
+    /// The `__dict__` slot of `py::dynamic_attr()` types, null for all others. The stable ABI
+    /// has no Py_TPFLAGS_MANAGED_DICT; every type reserves the slot so that all pybind11 types
+    /// keep one instance size (PyType_FromMetaclass() rejects bases of different sizes).
+    PyObject *dict;
+#endif
+
+    /// Allocates the non-simple storage for `tinfo`. The result is null for the simple layout.
+    static nonsimple_values_and_holders allocate_layout(const std::vector<type_info *> &tinfo);
 
     /// Initializes all of the above type/values/holders data (but not the instance values
-    /// themselves)
-    void allocate_layout();
+    /// themselves) and takes ownership of `storage` from allocate_layout()
+    void init_layout(const nonsimple_values_and_holders &storage) noexcept;
 
     /// Destroys/deallocates all of the above
     void deallocate_layout();
@@ -697,6 +842,35 @@ struct instance {
 
 static_assert(std::is_standard_layout<instance>::value,
               "Internal error: `pybind11::detail::instance` is not standard layout!");
+
+inline instance *get_instance(PyObject *obj, Py_ssize_t offset) noexcept {
+    return reinterpret_cast<instance *>(reinterpret_cast<char *>(obj) + offset);
+}
+
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+/// Offset of the `instance` data (PEP 697 type data) from the start of the Python object.
+Py_ssize_t instance_data_offset();
+inline instance *get_instance(PyObject *obj) { return get_instance(obj, instance_data_offset()); }
+inline PyObject *instance_object(instance *inst) {
+    return reinterpret_cast<PyObject *>(reinterpret_cast<char *>(inst) - instance_data_offset());
+}
+#else
+// make_object_base_type() gives the instance a layout starting with PyObject_HEAD.
+constexpr Py_ssize_t instance_data_offset() noexcept { return 0; }
+inline instance *get_instance(PyObject *obj) { return reinterpret_cast<instance *>(obj); }
+inline PyObject *instance_object(instance *inst) { return reinterpret_cast<PyObject *>(inst); }
+#endif
+
+/// The C++ data of an object of a pybind11 type with PYBIND11_TYPE_DATA_SIZE(T) as basicsize
+/// (not for `instance`: its offset is cached, see get_instance()).
+template <typename T>
+T *type_data(PyObject *obj) {
+#if defined(PYBIND11_OPAQUE_PYOBJECT)
+    return static_cast<T *>(PyObject_GetTypeData(obj, Py_TYPE(obj)));
+#else
+    return reinterpret_cast<T *>(obj);
+#endif
+}
 
 // Some older compilers (e.g. gcc 9.4.0) require
 //     static_assert(always_false<T>::value, "...");
@@ -848,6 +1022,16 @@ using any_of = std::disjunction<Ts...>;
 #endif
 template <class... Ts>
 using none_of = negation<any_of<Ts...>>;
+
+template <typename CharT>
+using is_std_char_type = any_of<std::is_same<CharT, char>, /* std::string */
+#if defined(PYBIND11_HAS_U8STRING)
+                                std::is_same<CharT, char8_t>, /* std::u8string */
+#endif
+                                std::is_same<CharT, char16_t>, /* std::u16string */
+                                std::is_same<CharT, char32_t>, /* std::u32string */
+                                std::is_same<CharT, wchar_t>   /* std::wstring */
+                                >;
 
 template <class T, template <class> class... Predicates>
 using satisfies_all_of = all_of<Predicates<T>...>;
@@ -1148,14 +1332,8 @@ PYBIND11_RUNTIME_EXCEPTION(cast_error, PyExc_RuntimeError) /// Thrown when pybin
                                                            /// casting error
 PYBIND11_RUNTIME_EXCEPTION(reference_cast_error, PyExc_RuntimeError) /// Used internally
 
-[[noreturn]] PYBIND11_NOINLINE void pybind11_fail(const char *reason) {
-    assert(!PyErr_Occurred());
-    throw std::runtime_error(reason);
-}
-[[noreturn]] PYBIND11_NOINLINE void pybind11_fail(const std::string &reason) {
-    assert(!PyErr_Occurred());
-    throw std::runtime_error(reason);
-}
+[[noreturn]] void pybind11_fail(const char *reason);
+[[noreturn]] void pybind11_fail(const std::string &reason);
 
 template <typename T, typename SFINAE = void>
 struct format_descriptor {};
@@ -1172,8 +1350,8 @@ struct format_descriptor<
 PYBIND11_NAMESPACE_BEGIN(detail)
 // Returns the index of the given type in the type char array below, and in the list in numpy.h
 // The order here is: bool; 8 ints ((signed,unsigned)x(8,16,32,64)bits); float,double,long double;
-// complex float,double,long double.  Note that the long double types only participate when long
-// double is actually longer than double (it isn't under MSVC).
+// complex float,double,long double.  The indices for double and long double are distinct
+// even when the two types have the same size (as on MSVC).
 // NB: not only the string below but also complex.h and numpy.h rely on this order.
 template <typename T, typename SFINAE = void>
 struct is_fmt_numeric {
@@ -1183,15 +1361,15 @@ template <typename T>
 struct is_fmt_numeric<T, enable_if_t<std::is_arithmetic<T>::value>> {
     static constexpr bool value = true;
     static constexpr int index
-        = std::is_same<T, bool>::value
+        = std::is_same<remove_cv_t<T>, bool>::value
               ? 0
               : 1
                     + (std::is_integral<T>::value
                            ? detail::log2(sizeof(T)) * 2 + std::is_unsigned<T>::value
                            : 8
-                                 + (std::is_same<T, double>::value        ? 1
-                                    : std::is_same<T, long double>::value ? 2
-                                                                          : 0));
+                                 + (std::is_same<remove_cv_t<T>, double>::value        ? 1
+                                    : std::is_same<remove_cv_t<T>, long double>::value ? 2
+                                                                                       : 0));
 };
 PYBIND11_NAMESPACE_END(detail)
 
@@ -1202,7 +1380,7 @@ struct format_descriptor<T, detail::enable_if_t<std::is_arithmetic<T>::value>> {
     static std::string format() { return std::string(1, c); }
 };
 
-#if !defined(PYBIND11_CPP17)
+#if !defined(__cpp_inline_variables) || __cpp_inline_variables < 201606L
 
 template <typename T>
 constexpr const char
@@ -1278,7 +1456,7 @@ struct overload_cast_impl {
 PYBIND11_NAMESPACE_END(detail)
 
 // overload_cast requires variable templates: C++14
-#if defined(PYBIND11_CPP14)
+#if defined(__cpp_variable_templates) && __cpp_variable_templates >= 201304L
 #    define PYBIND11_OVERLOAD_CAST 1
 /// Syntax sugar for resolving overloaded function pointers:
 ///  - regular: static_cast<Return (Class::*)(Arg0, Arg1, Arg2)>(&Class::func)
@@ -1292,7 +1470,8 @@ static constexpr detail::overload_cast_impl<Args...> overload_cast{};
 ///  - sweet:   overload_cast<Arg>(&Class::func, const_)
 static constexpr auto const_ = std::true_type{};
 
-#if !defined(PYBIND11_CPP14) // no overload_cast: providing something that static_assert-fails:
+#if !defined(__cpp_variable_templates) || __cpp_variable_templates < 201304L
+// No overload_cast: providing something that static_assert-fails.
 template <typename... Args>
 struct overload_cast {
     static_assert(detail::deferred_t<std::false_type, Args...>::value,
@@ -1409,10 +1588,15 @@ inline void silence_unused_warnings(Args &&...) {}
 #    define PYBIND11_DETAILED_ERROR_MESSAGES
 #endif
 
-// CPython 3.11+ provides Py_TPFLAGS_MANAGED_DICT, but PyPy3.11 does not, see PR #5508.
+// CPython 3.11+ provides Py_TPFLAGS_MANAGED_DICT, but PyPy3.11 does not, see PR #5508. (The
+// stable ABI has neither; it records the `__dict__` offset in type_info::dictoffset instead.)
 #if PY_VERSION_HEX < 0x030B0000 || defined(PYPY_VERSION)
 #    define PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET
 #endif
 
 PYBIND11_NAMESPACE_END(detail)
 PYBIND11_NAMESPACE_END(PYBIND11_NAMESPACE)
+
+#ifndef PYBIND11_PRECOMPILED
+#    include "common-inl.h" // IWYU pragma: export
+#endif

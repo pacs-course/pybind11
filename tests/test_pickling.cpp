@@ -10,8 +10,10 @@
 
 #include "pybind11_tests.h"
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace exercise_trampoline {
@@ -56,6 +58,84 @@ void wrap(py::module m) {
 }
 
 } // namespace exercise_trampoline
+
+namespace user_reduce_ex {
+
+struct Base {
+    std::string value;
+};
+struct Derived : Base {};
+struct After {
+    std::string value;
+};
+struct Before {
+    std::string value;
+};
+
+template <typename Class>
+void def_pickle(Class &cl) {
+    using T = typename Class::type;
+    cl.def(py::pickle([](const T &self) { return self.value; },
+                      [](const std::string &value) {
+                          T self;
+                          self.value = value;
+                          return self;
+                      }));
+}
+
+template <typename Class>
+void def_init_and_value(Class &cl) {
+    using T = typename Class::type;
+    cl.def(py::init([](const std::string &value) {
+          T self;
+          self.value = value;
+          return self;
+      }))
+        .def_readonly("value", &T::value);
+}
+
+template <typename Class>
+void def_reduce_ex(Class &cl) {
+    cl.def("__reduce_ex__", [](const py::object &self, int protocol) {
+        return py::make_tuple(py::type::of(self),
+                              py::make_tuple("custom:" + std::to_string(protocol)));
+    });
+}
+
+void wrap(py::module_ &m) {
+    // `__reduce_ex__` in a base class, `py::pickle()` in the derived class
+    py::class_<Base> base(m, "ReduceExBase");
+    def_init_and_value(base);
+    def_reduce_ex(base);
+    py::class_<Derived, Base> derived(m, "ReduceExDerived");
+    def_init_and_value(derived);
+    def_pickle(derived);
+
+    py::class_<After> after(m, "ReduceExAfter");
+    def_init_and_value(after);
+    def_pickle(after);
+    def_reduce_ex(after);
+
+    py::class_<Before> before(m, "ReduceExBefore");
+    def_init_and_value(before);
+    def_reduce_ex(before);
+    def_pickle(before);
+}
+
+} // namespace user_reduce_ex
+
+struct PickleableWithDictTracked {
+    explicit PickleableWithDictTracked(int value) : value(value) { ++alive; }
+    PickleableWithDictTracked(PickleableWithDictTracked &&other) noexcept : value(other.value) {
+        ++alive;
+    }
+    ~PickleableWithDictTracked() { --alive; }
+
+    int value;
+    static std::atomic<int> alive;
+};
+
+std::atomic<int> PickleableWithDictTracked::alive{0};
 
 TEST_SUBMODULE(pickling, m) {
     m.def("simple_callable", []() { return 20220426; });
@@ -187,5 +267,20 @@ TEST_SUBMODULE(pickling, m) {
             }));
 #endif
 
+    // test_setstate_dict_lookup_error: a Python subclass supplies the instance dict.
+    py::class_<PickleableWithDictTracked>(m, "PickleableWithDictTracked")
+        .def(py::init<int>())
+        .def_readonly("value", &PickleableWithDictTracked::value)
+        .def_static("alive", [] { return PickleableWithDictTracked::alive.load(); })
+        .def(py::pickle(
+            [](const py::object &self) {
+                return py::make_tuple(self.attr("value"), self.attr("__dict__"));
+            },
+            [](const py::tuple &t) {
+                return std::make_pair(PickleableWithDictTracked(t[0].cast<int>()),
+                                      t[1].cast<py::dict>());
+            }));
+
     exercise_trampoline::wrap(m);
+    user_reduce_ex::wrap(m);
 }

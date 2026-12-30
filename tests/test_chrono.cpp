@@ -8,7 +8,11 @@
     BSD-style license that can be found in the LICENSE file.
 */
 
+// Keep operators first to catch detail::int_ hiding the Python integer wrapper.
+// clang-format off
+#include <pybind11/operators.h>
 #include <pybind11/chrono.h>
+// clang-format on
 
 #include "pybind11_tests.h"
 
@@ -44,6 +48,15 @@ TEST_SUBMODULE(chrono, m) {
     // Round trip the passed in system clock time
     m.def("test_chrono2", [](system_time t) { return t; });
 
+    // Check each direction independently, without an ambiguous local datetime
+    // hiding which instant the system-clock caster selected.
+    using timestamp_us
+        = std::chrono::time_point<std::chrono::system_clock, std::chrono::microseconds>;
+    m.def("test_chrono_system_clock_as_us",
+          [](timestamp_us t) { return t.time_since_epoch().count(); });
+    m.def("test_chrono_system_clock_from_us",
+          [](int64_t us) { return timestamp_us(std::chrono::microseconds(us)); });
+
     // test_chrono_duration_roundtrip
     // Round trip the passed in duration
     m.def("test_chrono3", [](std::chrono::system_clock::duration d) { return d; });
@@ -66,6 +79,9 @@ TEST_SUBMODULE(chrono, m) {
     // Float durations (issue #719)
     m.def("test_chrono_float_diff",
           [](std::chrono::duration<float> a, std::chrono::duration<float> b) { return a - b; });
+
+    // test_chrono_duration_out_of_range
+    m.def("test_chrono_int32_ms", [](std::chrono::duration<int32_t, std::milli> d) { return d; });
 
     m.def("test_nano_timepoint",
           [](timestamp start, timespan delta) -> timestamp { return start + delta; });

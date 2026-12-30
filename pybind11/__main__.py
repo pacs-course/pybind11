@@ -1,22 +1,32 @@
 # pylint: disable=missing-function-docstring
 from __future__ import annotations
 
+__lazy_modules__ = {
+    "argparse",
+    "functools",
+    "pathlib",
+    "pybind11._version",
+    "pybind11.commands",
+    "sysconfig",
+}
+
 import argparse
 import functools
 import sys
 import sysconfig
 from pathlib import Path
 
-from ._version import __version__
-from .commands import (
+from pybind11._version import __version__
+from pybind11.commands import (
     _quote as quote,
 )
-from .commands import (
+from pybind11.commands import (
     get_cflags,
     get_cmake_dir,
     get_include_dirs,
     get_ldflags,
     get_pkgconfig_dir,
+    get_source_dir,
 )
 
 
@@ -49,6 +59,12 @@ def main() -> None:
         "--pkgconfigdir",
         action="store_true",
         help="Print the pkgconfig directory, ideal for setting $PKG_CONFIG_PATH.",
+    )
+    parser.add_argument(
+        "--srcdir",
+        action="store_true",
+        help="Print the directory containing the library sources for the optional"
+        " precompiled mode.",
     )
     parser.add_argument(
         "--extension-suffix",
@@ -101,6 +117,8 @@ def main() -> None:
         print(quote(get_cmake_dir()))
     if args.pkgconfigdir:
         print(quote(get_pkgconfig_dir()))
+    if args.srcdir:
+        print(quote(get_source_dir()))
     if args.extension_suffix:
         print(ext_suffix)
 

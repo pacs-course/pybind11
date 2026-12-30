@@ -15,6 +15,9 @@
 #if defined(PYPY_VERSION)
 #    error Embedding the interpreter is not supported with PyPy
 #endif
+#if defined(Py_LIMITED_API)
+#    error "pybind11/embed.h is not available under the stable ABI (Py_LIMITED_API)."
+#endif
 
 #define PYBIND11_EMBEDDED_MODULE_IMPL(name)                                                       \
     extern "C" PyObject *pybind11_init_impl_##name();                                             \
@@ -66,7 +69,7 @@ PYBIND11_NAMESPACE_BEGIN(detail)
 
 /// Python 2.7/3.x compatible version of `PyImport_AppendInittab` and error checks.
 struct embedded_module {
-    using init_t = PyObject *(*) ();
+    using init_t = PyObject *(*)();
     embedded_module(const char *name, init_t init) {
         if (Py_IsInitialized() != 0) {
             pybind11_fail("Can't add new modules after the interpreter has been initialized");

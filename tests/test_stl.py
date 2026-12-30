@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
 import weakref
 
 import pytest
 
-import env  # noqa: F401
+import env
+import pybind11_tests
 from pybind11_tests import ConstructorStats, UserType
 from pybind11_tests import stl as m
 
@@ -157,6 +162,38 @@ def test_string_view_life_support_for_nested_containers():
     assert len(destroyed) == 4
 
 
+def test_element_casters_kept_alive():
+    """#2527: elements can refer to data that their type casters own."""
+    # One string fits the small string optimization, one is on the heap.
+    strs = ["short", "a string that is too long for the small string optimization"]
+    assert m.load_vector_cstr(strs) == strs
+    assert m.load_vector_cstr(s.encode() for s in strs) == strs
+    assert m.load_vector_cstr(["a", None, "b"]) == ["a", None, "b"]
+    assert m.load_vector_wcstr(strs) == strs
+    assert m.load_vector_str_ptr(strs) == strs
+    assert m.load_vector_str_ref(strs) == strs
+    assert m.load_nested_vector_cstr([strs, strs[::-1]]) == [strs, strs[::-1]]
+    pairs = list(zip(strs, range(2)))
+    assert m.load_vector_pair_cstr(pairs) == pairs
+    assert m.load_array_cstr(strs) == strs
+    assert m.load_valarray_cstr(strs) == strs
+    assert sorted(m.load_set_cstr(set(strs))) == sorted(strs)
+    str_map = dict(zip(strs, strs[::-1]))
+    assert m.load_map_cstr(str_map) == str_map
+    str_lists = {"x": strs, "y": strs[::-1]}
+    assert m.load_map_array_cstr(str_lists) == str_lists
+    # A custom type caster that declares `refers_to_caster`
+    assert m.load_vector_span([[1, 2], [3, 4, 5]]) == [[1, 2], [3, 4, 5]]
+    if hasattr(m, "load_optional_cstr"):
+        assert m.load_optional_cstr(strs[0]) == strs[0]
+        assert m.load_optional_cstr(strs[1]) == strs[1]
+    if hasattr(m, "load_variant_vector_cstr"):
+        assert m.load_variant_vector_cstr(strs) == strs
+        # The type caster of a rejected alternative is released before the call
+        assert m.load_variant_token_view("x") == (0, 1)
+        assert m.load_variant_token_view(1) == (1, 0)
+
+
 def test_deque():
     """std::deque <-> list"""
     lst = m.cast_deque()
@@ -188,6 +225,89 @@ def test_array_no_default_ctor():
     assert [e.val for e in lst.arr] == [13, 23]
     lst.arr = m.NoDefaultCtorArray(4).arr
     assert [e.val for e in lst.arr] == [14, 24]
+    lst.arr = (m.NoDefaultCtor(i) for i in (5, 6))
+    assert [e.val for e in lst.arr] == [5, 6]
+    with pytest.raises(TypeError):
+        lst.arr = [m.NoDefaultCtor(7), 8]
+    assert [e.val for e in lst.arr] == [5, 6]
+
+
+@pytest.mark.parametrize(
+    ("load", "item_type", "offset"),
+    [
+        pytest.param(
+            m.load_array_not_copy_assignable,
+            m.NotCopyAssignable,
+            0,
+            id="not_copy_assignable",
+        ),
+        pytest.param(
+            m.load_array_assign_is_no_op, m.AssignIsNoOp, 0, id="assign_is_no_op"
+        ),
+        pytest.param(
+            m.load_array_throwing_default_ctor,
+            m.ThrowingDefaultCtor,
+            0,
+            id="throwing_default_ctor",
+        ),
+        pytest.param(
+            m.load_array_no_default_ctor, m.NoDefaultCtor, 0, id="no_default_ctor"
+        ),
+        pytest.param(
+            m.load_array_ctor_template_lvalue,
+            m.CtorTemplateLvalue,
+            100,
+            id="ctor_template_lvalue",
+        ),
+    ],
+)
+def test_array_element_types(load, item_type, offset):
+    # `offset` is what the constructor template adds when the elements are constructed.
+    assert load([item_type(1), item_type(2)]) == [1 + offset, 2 + offset]
+    with pytest.raises(TypeError):
+        load([item_type(1)])
+    with pytest.raises(TypeError):
+        load([item_type(1), 2])
+
+
+def test_array_cast_only_element():
+    assert m.cast_array_cast_only_element() == [1, 2]
+
+
+def test_array_nested():
+    assert m.nested_array_cast_sequence([("a", "b"), ["c", "d"]]) == [
+        ["a", "b"],
+        ["c", "d"],
+    ]
+    with pytest.raises(TypeError):
+        m.nested_array_cast_sequence([("a", "b"), ("c",)])
+    assert m.nested_numeric_array_cast_sequence([(1, 2j), [3.5, 4]]) == [
+        [1, 2j],
+        [3.5, 4],
+    ]
+    with pytest.raises(TypeError):
+        m.nested_numeric_array_cast_sequence([(1, 2j), [3.5]])
+    assert m.load_array_opaque_const_int_array([m.make_opaque_const_int_array()]) == 7
+
+
+def test_array_large():
+    size = 102400
+    assert m.sum_large_array(range(size)) == (size - 1) * size // 2
+    with pytest.raises(TypeError):
+        m.sum_large_array(range(size - 1))
+    with pytest.raises(TypeError):
+        m.sum_large_array([0] * (size - 1) + ["x"])
+
+
+def test_array_custom_type():
+    """A fixed-size `ArrayType` other than `std::array` only has to be constructible."""
+    assert m.fixed_array3_cast_sequence([1, 2, 3]) == [1.0, 2.0, 3.0]
+    with pytest.raises(TypeError):
+        m.fixed_array3_cast_sequence([1, 2])
+
+
+def test_array_custom_resizable_type():
+    assert m.load_resizable_array([1, 2, 3]) == [1, 2, 3]
 
 
 def test_valarray(doc):
@@ -196,6 +316,10 @@ def test_valarray(doc):
     assert lst == [1, 4, 9]
     assert m.load_valarray(lst)
     assert m.load_valarray(tuple(lst))
+    assert m.valarray_cast_sequence(i * i for i in range(4)) == [0, 1, 4, 9]
+    assert m.valarray_cast_sequence([]) == []
+    with pytest.raises(TypeError):
+        m.valarray_cast_sequence([1, "x"])
 
     assert doc(m.cast_valarray) == "cast_valarray() -> list[int]"
     assert (
@@ -289,38 +413,6 @@ def test_optional():
     assert holder.member_initialized()
 
     props = m.OptionalProperties()
-    assert int(props.access_by_ref) == 42
-    assert int(props.access_by_copy) == 42
-
-
-@pytest.mark.skipif(
-    not hasattr(m, "has_exp_optional"), reason="no <experimental/optional>"
-)
-def test_exp_optional():
-    assert m.double_or_zero_exp(None) == 0
-    assert m.double_or_zero_exp(42) == 84
-    pytest.raises(TypeError, m.double_or_zero_exp, "foo")
-
-    assert m.half_or_none_exp(0) is None
-    assert m.half_or_none_exp(42) == 21
-    pytest.raises(TypeError, m.half_or_none_exp, "foo")
-
-    assert m.test_nullopt_exp() == 42
-    assert m.test_nullopt_exp(None) == 42
-    assert m.test_nullopt_exp(42) == 42
-    assert m.test_nullopt_exp(43) == 43
-
-    assert m.test_no_assign_exp() == 42
-    assert m.test_no_assign_exp(None) == 42
-    assert m.test_no_assign_exp(m.NoAssign(43)) == 43
-    pytest.raises(TypeError, m.test_no_assign_exp, 43)
-
-    holder = m.OptionalExpHolder()
-    mvalue = holder.member
-    assert mvalue.initialized
-    assert holder.member_initialized()
-
-    props = m.OptionalExpProperties()
     assert int(props.access_by_ref) == 42
     assert int(props.access_by_copy) == 42
 
@@ -433,6 +525,31 @@ def test_fs_path():
 
 
 @pytest.mark.skipif(not hasattr(m, "has_filesystem"), reason="no <filesystem>")
+@pytest.mark.skipif("env.GRAALPY", reason="Cannot reliably trigger GC")
+@pytest.mark.parametrize(
+    ("path_value", "wide"),
+    [(b"foo/bar", False), ("foo/bar", True)],
+    ids=["narrow", "wide"],
+)
+def test_fs_path_releases_references_when_assignment_throws(path_value, wide):
+    destroyed = []
+
+    class TrackedPath(type(path_value)):
+        def __del__(self):
+            destroyed.append(None)
+
+    class PathLike:
+        def __fspath__(self):
+            return TrackedPath(path_value)
+
+    with pytest.raises(RuntimeError, match="^path assignment failed$"):
+        m.throw_in_path_assignment(PathLike(), wide)
+
+    pytest.gc_collect()
+    assert destroyed == [None]
+
+
+@pytest.mark.skipif(not hasattr(m, "has_filesystem"), reason="no <filesystem>")
 def test_path_typing(doc):
     # Single argument
     assert (
@@ -498,6 +615,50 @@ def test_variant_monostate(doc):
         doc(m.load_monostate_variant)
         == "load_monostate_variant(arg0: None | typing.SupportsInt | typing.SupportsIndex | str) -> str"
     )
+
+
+@pytest.mark.skipif(not hasattr(m, "load_assign_only_variant"), reason="no <variant>")
+def test_variant_assign_only():
+    """Custom variants can accept an alternative by assignment only"""
+    assert m.load_assign_only_variant(1) == "int"
+    assert m.load_assign_only_variant(1.5) == "double"
+    assert m.cast_assign_only_variant() == 2.5
+    # A derived caster can write `value` as the variant type.
+    assert m.load_direct_variant(1) == "int"
+    assert m.load_direct_variant(1.5) == "double"
+
+
+@pytest.mark.skipif(not hasattr(m, "load_no_default_variant"), reason="no <variant>")
+def test_variant_no_default_ctor():
+    obj = m.make_no_default_variant(7)
+    assert obj.val == 7
+    for f in (
+        m.load_no_default_variant,
+        m.load_no_default_variant_ref,
+        m.load_no_default_variant_rref,
+        m.load_no_default_variant_ptr,
+    ):
+        assert f(obj) == "NoDefaultCtor"
+        assert f("x") == "std::string"
+    with pytest.raises(TypeError):
+        m.load_no_default_variant(1)
+
+
+@pytest.mark.skipif(not hasattr(m, "VariantSource"), reason="no <variant>")
+def test_variant_no_default_ctor_self_alias():
+    class Source(m.VariantSource):
+        def __init__(self):
+            super().__init__()
+            self.obj = m.TrackedAlternative(3)
+
+        def get(self):
+            return self.obj
+
+    source = Source()
+    # The object now refers to the alternative in the override caster.
+    source.obj = m.variant_source_alternative(source)
+    assert m.variant_source_alternative(source).val == 3
+    assert m.tracked_dead_copies() == 0
 
 
 def test_vec_of_reference_wrapper():
@@ -580,6 +741,65 @@ def test_array_cast_sequence():
     assert m.array_cast_sequence((1, 2, 3)) == [1, 2, 3]
 
 
+# (load, item_type, size): one entry for each of the element loops in `array_caster`.
+ARRAY_CASTER_LOADS = [
+    pytest.param(m.load_array_enum, m.ArrayElementEnum, 2, id="array_assign"),
+    pytest.param(m.valarray_cast_sequence, int, 3, id="valarray"),
+    pytest.param(
+        m.load_array_no_default_ctor, m.NoDefaultCtor, 2, id="array_construct"
+    ),
+]
+
+
+class SequenceWithChangingLen:
+    """Reports `lens[0]` when first asked for its length, `lens[1]` after that."""
+
+    def __init__(self, items, lens):
+        self.items = items
+        self.lens = list(lens)
+        self.indices = []
+
+    def __len__(self):
+        return self.lens.pop(0) if len(self.lens) > 1 else self.lens[0]
+
+    def __getitem__(self, index):
+        self.indices.append(index)
+        return self.items[index]
+
+
+@pytest.mark.parametrize(("load", "item_type", "size"), ARRAY_CASTER_LOADS)
+@pytest.mark.parametrize("len_change", [-1, 1])
+def test_array_caster_len_changes(load, item_type, size, len_change):
+    """The length is determined only once, which rules out out-of-bounds accesses."""
+    items = [item_type(i) for i in range(size + 1)]
+    seq = SequenceWithChangingLen(items, [size, size + len_change])
+    assert load(seq) == list(range(size))
+    assert seq.indices == list(range(size))
+
+
+@pytest.mark.parametrize(("load", "item_type", "size"), ARRAY_CASTER_LOADS)
+def test_array_caster_len_exceeds_items(load, item_type, size):
+    items = [item_type(i) for i in range(size - 1)]
+    seq = SequenceWithChangingLen(items, [size])
+    with pytest.raises(IndexError):
+        load(seq)
+    assert seq.indices == list(range(size))
+
+
+@pytest.mark.parametrize(("load", "item_type", "size"), ARRAY_CASTER_LOADS)
+def test_array_caster_items_created_on_the_fly(load, item_type, size):
+    """Each item is kept alive until its value was copied (no use-after-free)."""
+
+    class OnTheFly:
+        def __len__(self):
+            return size
+
+        def __getitem__(self, index):
+            return item_type(index + 10)  # The sequence does not retain the item.
+
+    assert load(OnTheFly()) == list(range(10, 10 + size))
+
+
 def test_issue_1561():
     """check fix for issue #1561"""
     bar = m.Issue1561Outer()
@@ -625,6 +845,62 @@ def test_list_caster_fully_consumes_generator_object():
     with pytest.raises(TypeError):
         m.pass_std_vector_int(gen_obj)
     assert not tuple(gen_obj)
+
+
+def test_list_caster_rejects_class_named_generator():
+    class generator:
+        pass
+
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.pass_std_vector_int(generator())
+
+
+@pytest.mark.skipif(sys.platform.startswith("emscripten"), reason="Requires threads")
+@pytest.mark.skipif(env.ANDROID or env.IOS, reason="Requires subprocess support")
+def test_generator_check_does_not_deadlock():
+    """Two threads doing the first generator conversion at once must both finish.
+
+    The stable-ABI generator check imports `types` once. If the import releases the GIL
+    while another thread holds it and waits on the once-only guard, neither thread can
+    proceed. Runs in a subprocess so a regression shows up as a timeout, not a hang.
+    """
+    script = textwrap.dedent(
+        f"""
+        import sys
+        import threading
+
+        sys.path.insert(0, {os.path.dirname(env.__file__)!r})
+        sys.path.insert(0, {os.path.dirname(pybind11_tests.__file__)!r})
+
+        from pybind11_tests import stl as m
+
+        # A cold import runs importlib Python code, which can release the GIL.
+        del sys.modules["types"]
+        sys.setswitchinterval(1e-6)
+        start = threading.Barrier(2)
+
+        def convert():
+            start.wait()
+            for _ in range(100):
+                assert m.pass_std_vector_int(x for x in (1, 2, 3)) == 112
+
+        threads = [threading.Thread(target=convert) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        print("done")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "done"
 
 
 def test_pass_std_set_int():
@@ -702,6 +978,41 @@ def test_pass_std_map_int():
         fn(FakePyMappingItemsNotCallable())
     with pytest.raises(TypeError):
         fn(FakePyMappingItemsWithArg())
+
+
+@pytest.mark.skipif("env.GRAALPY", reason="Cannot reliably trigger GC")
+@pytest.mark.parametrize("when", ["key_conversion", "value_caster_construction"])
+def test_map_caster_item_life_support(when):
+    # Design background: PR #6096, "Why these lifetime tests are deliberately
+    # implementation-aware".
+    # Clearing the dict drops its reference to the mapped value. Assert before
+    # conversion resumes so a regression fails before a dangling pointer is used.
+    destroyed = []
+
+    class TrackedInt(int):
+        def __del__(self):
+            destroyed.append(None)
+
+    def clear_dict():
+        d.clear()
+        pytest.gc_collect()
+        assert not destroyed
+
+    class ClearDictOnIndex:
+        def __index__(self):
+            clear_dict()
+            return 1
+
+    if when == "key_conversion":
+        d = {ClearDictOnIndex(): TrackedInt(2)}
+        assert m.pass_std_map_int(d) == 1502
+    else:
+        d = {1: TrackedInt(2)}
+        assert m.load_map_with_caster_callback(d, clear_dict) == 2
+
+    assert d == {}
+    pytest.gc_collect()
+    assert destroyed == [None]
 
 
 @pytest.mark.parametrize(
@@ -861,3 +1172,53 @@ def test_set_caster_protocol(doc):
         m.roundtrip_std_set_int_noconvert(FormalSetLike(1, 2, 3))
     with pytest.raises(TypeError):
         m.roundtrip_std_set_int_noconvert(BareSetLike(1, 2, 3))
+
+
+@pytest.mark.parametrize(
+    "name", ["map", "zip", "dict_keys", "dict_values", "dict_items"]
+)
+def test_non_iterable_user_class_named_like_builtin_iterable(name):
+    obj = type(name, (), {})()
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.pass_std_vector_int(obj)
+    if name == "dict_keys":
+        with pytest.raises(TypeError, match="incompatible function arguments"):
+            m.pass_std_set_int(obj)
+
+
+def test_issue_5558_getitem_without_len_is_not_a_sequence():
+    # A map-like object with __getitem__ but no __len__ does not follow the
+    # sequence protocol, so the vector overload must not probe it and the
+    # exact Issue5558Derived overload must be reached.
+    assert m.issue_5558_overload(m.Issue5558Derived()) == "Issue5558Derived"
+    assert m.issue_5558_overload([m.Issue5558Base()]) == "vector<Issue5558Base>"
+
+    class GetItemOnly:
+        def __getitem__(self, key):
+            raise KeyError(key)
+
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.roundtrip_std_vector_int(GetItemOnly())
+
+    class OldStyleSequence:
+        # Old-style sequence protocol: integer __getitem__ ending in
+        # IndexError, but no __len__.
+        def __getitem__(self, index):
+            if index in (0, 1):
+                return index + 1
+            raise IndexError(index)
+
+    # std::deque/std::list only iterate, so they keep accepting this;
+    # std::vector/std::array call size() and must reject it cleanly.
+    assert m.roundtrip_std_deque_int(OldStyleSequence()) == [1, 2]
+    assert m.roundtrip_std_list_int(OldStyleSequence()) == [1, 2]
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.roundtrip_std_vector_int(OldStyleSequence())
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.load_array(OldStyleSequence())
+
+    # __len__ is a special method: an instance attribute does not count.
+    instance_len = OldStyleSequence()
+    instance_len.__len__ = lambda: 2
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        m.roundtrip_std_vector_int(instance_len)

@@ -247,7 +247,8 @@ def test_integer_casting():
     assert "incompatible function arguments" in str(excinfo.value)
 
 
-def test_int_convert(doc):
+@pytest.mark.parametrize("prefix", ["int", "uint"])
+def test_int_convert(doc, prefix):
     class Int:
         def __int__(self):
             return 42
@@ -284,13 +285,14 @@ def test_int_convert(doc):
         def __int__(self):
             return 42
 
-    convert, noconvert = m.int_passthrough, m.int_passthrough_noconvert
+    convert = getattr(m, f"{prefix}_passthrough")
+    noconvert = getattr(m, f"{prefix}_passthrough_noconvert")
 
     assert (
         doc(convert)
-        == "int_passthrough(arg0: typing.SupportsInt | typing.SupportsIndex) -> int"
+        == f"{prefix}_passthrough(arg0: typing.SupportsInt | typing.SupportsIndex) -> int"
     )
-    assert doc(noconvert) == "int_passthrough_noconvert(arg0: int) -> int"
+    assert doc(noconvert) == f"{prefix}_passthrough_noconvert(arg0: int) -> int"
 
     def requires_conversion(v):
         pytest.raises(TypeError, noconvert, v)
@@ -302,7 +304,7 @@ def test_int_convert(doc):
     assert noconvert(7) == 7
     cant_convert(3.14159)
     # TODO: Avoid DeprecationWarning in `PyLong_AsLong` (and similar)
-    if sys.version_info < (3, 10) and env.CPYTHON:
+    if sys.version_info < (3, 10) and env.CPYTHON and prefix == "int":
         with pytest.deprecated_call():
             assert convert(Int()) == 42
     else:
@@ -365,6 +367,30 @@ def test_int_convert(doc):
     cant_convert(IndexFloatIntFloat())  # convert mode rejects (both fail)
     requires_conversion(IndexFloatIntFloat())  # noconvert mode also rejects
 
+    # gh-2862: only "does not convert" errors are cleared
+    class RaisingOnIndex:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def __index__(self):
+            raise self.exc
+
+        def __int__(self):
+            return 42
+
+    class RaisingOnInt:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def __int__(self):
+            raise self.exc
+
+    for exc in (KeyboardInterrupt, RuntimeError):
+        pytest.raises(exc, convert, RaisingOnIndex(exc))
+        pytest.raises(exc, noconvert, RaisingOnIndex(exc))
+        pytest.raises(exc, convert, RaisingOnInt(exc))
+        requires_conversion(RaisingOnInt(exc))
+
 
 def test_float_convert(doc):
     class Int:
@@ -401,11 +427,33 @@ def test_float_convert(doc):
     assert pytest.approx(noconvert(3)) == 3.0
     cant_convert(Int())
 
+    # gh-2862: only "does not convert" errors are cleared
+    class RaisingOnFloat:
+        def __init__(self, exc):
+            self.exc = exc
 
-def test_numpy_int_convert():
+        def __float__(self):
+            raise self.exc
+
+    class RaisingOnIndex:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def __index__(self):
+            raise self.exc
+
+    for exc in (KeyboardInterrupt, RuntimeError):
+        pytest.raises(exc, convert, RaisingOnFloat(exc))
+        requires_conversion(RaisingOnFloat(exc))
+        pytest.raises(exc, convert, RaisingOnIndex(exc))
+
+
+@pytest.mark.parametrize("prefix", ["int", "uint"])
+def test_numpy_int_convert(prefix):
     np = pytest.importorskip("numpy")
 
-    convert, noconvert = m.int_passthrough, m.int_passthrough_noconvert
+    convert = getattr(m, f"{prefix}_passthrough")
+    noconvert = getattr(m, f"{prefix}_passthrough_noconvert")
 
     def require_implicit(v):
         pytest.raises(TypeError, noconvert, v)
@@ -417,7 +465,7 @@ def test_numpy_int_convert():
     # The implicit conversion from np.float32 is undesirable but currently accepted.
     # TODO: Avoid DeprecationWarning in `PyLong_AsLong` (and similar)
     # https://github.com/pybind/pybind11/issues/3408
-    if sys.version_info < (3, 10) and env.CPYTHON:
+    if sys.version_info < (3, 10) and env.CPYTHON and prefix == "int":
         with pytest.deprecated_call():
             assert convert(np.float32(3.14159)) == 3
     else:
@@ -461,6 +509,19 @@ def test_tuple(doc):
     assert m.lvalue_nested() == ("lvalue", ("lvalue", ("lvalue", "lvalue")))
 
     assert m.int_string_pair() == (2, "items")
+
+
+def test_tuple_items_created_on_the_fly():
+    """Each item is kept alive until its value was copied (no use-after-free)."""
+
+    class OnTheFly:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            return m.TupleItem(index)  # The sequence does not retain the item.
+
+    assert m.pair_item_sources_were_alive(OnTheFly()) == (True, True)
 
 
 def test_builtins_cast_return_none():
@@ -632,6 +693,107 @@ def test_complex_index_handling():
     assert isinstance(result, complex)
     assert result.real == 42.0
     assert result.imag == 0.0
+
+
+@pytest.mark.parametrize("base", [object, int, float])
+def test_complex_method_precedence(base):
+    class ComplexAndIndex(base):
+        def __complex__(self):
+            return 3.0 + 4.0j
+
+        def __index__(self):
+            return 42
+
+    value = ComplexAndIndex()
+    assert m.complex_convert(value) == 3.0 + 4.0j
+    if base is object:
+        with pytest.raises(TypeError):
+            m.complex_noconvert(value)
+    else:
+        assert m.complex_noconvert(value) == 3.0 + 4.0j
+
+
+@pytest.mark.parametrize("function", [m.complex_convert, m.complex_noconvert])
+def test_complex_subclass_with_index(function):
+    class ComplexWithIndex(complex):
+        def __index__(self):
+            return 42
+
+    assert function(ComplexWithIndex(3.0, 4.0)) == 3.0 + 4.0j
+
+
+def test_complex_method_error_with_index():
+    class ComplexAndIndex:
+        def __complex__(self):
+            raise ValueError("complex conversion failed")
+
+        def __index__(self):
+            return 42
+
+    with pytest.raises(TypeError):
+        m.complex_convert(ComplexAndIndex())
+
+
+@pytest.mark.parametrize("function", [m.complex_convert, m.complex_noconvert])
+def test_complex_method_wrong_return_type(function):
+    class BadComplex:
+        def __complex__(self):
+            return 2.0
+
+    with pytest.raises(TypeError):
+        function(BadComplex())
+
+
+def test_complex_method_instance_shadow_ignored():
+    # Special-method lookup reads the type, not an instance attribute.
+    class Shadowed:
+        def __complex__(self):
+            return 1.0 + 2.0j
+
+    value = Shadowed()
+    value.__complex__ = lambda: 9.0 + 10.0j
+    assert m.complex_convert(value) == 1.0 + 2.0j
+
+
+@pytest.mark.parametrize("base", [object, int, float])
+@pytest.mark.parametrize("descriptor", [staticmethod, classmethod])
+def test_complex_method_descriptors(base, descriptor):
+    class Convertible(base):
+        @descriptor
+        def __complex__(*args):
+            assert args == (() if descriptor is staticmethod else (Convertible,))
+            return 1.0 + 2.0j
+
+    value = Convertible()
+    assert m.complex_convert(value) == complex(value) == 1.0 + 2.0j
+    if base is not object:
+        assert m.complex_noconvert(value) == 1.0 + 2.0j
+
+
+def test_complex_callable_without_descriptor():
+    class ComplexCallable:
+        def __call__(self):
+            return 3.0 + 4.0j
+
+    class Convertible:
+        __complex__ = ComplexCallable()
+
+    value = Convertible()
+    assert m.complex_convert(value) == complex(value) == 3.0 + 4.0j
+
+
+def test_complex_custom_descriptor():
+    class ComplexDescriptor:
+        def __get__(self, instance, owner):
+            return lambda: complex(instance.real, instance.imag)
+
+    class Convertible:
+        __complex__ = ComplexDescriptor()
+        real = 5.0
+        imag = 6.0
+
+    value = Convertible()
+    assert m.complex_convert(value) == complex(value) == 5.0 + 6.0j
 
 
 def test_overload_resolution_float_int():

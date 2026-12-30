@@ -51,8 +51,9 @@ void bind_ConstructorStats(py::module_ &m) {
         .def_readwrite("copy_constructions", &ConstructorStats::copy_constructions)
         .def_readwrite("move_constructions", &ConstructorStats::move_constructions)
         .def_static("get",
-                    (ConstructorStats & (*) (py::object)) & ConstructorStats::get,
+                    (ConstructorStats & (*)(py::object)) & ConstructorStats::get,
                     py::return_value_policy::reference_internal)
+        .def_static("reset_all", &ConstructorStats::reset_all)
 
         // Not exactly ConstructorStats, but related: expose the internal pybind number of
         // registered instances to allow instance cleanup checks (invokes a GC first)
@@ -75,6 +76,13 @@ const char *cpp_std() {
 #endif
 }
 
+// Regression guard: ensure PYBIND11_MODULE expands cleanly under -Wunsafe-buffer-usage.
+// Keep enabled to EOF (popping inside the module body suppresses Clang's diagnostic).
+#if defined(__clang__) && defined(__has_warning)
+#    if __has_warning("-Wunsafe-buffer-usage")
+#        pragma clang diagnostic error "-Wunsafe-buffer-usage"
+#    endif
+#endif
 PYBIND11_MODULE(pybind11_tests, m, py::mod_gil_not_used()) {
     m.doc() = "pybind11 test module";
 
@@ -89,6 +97,15 @@ PYBIND11_MODULE(pybind11_tests, m, py::mod_gil_not_used()) {
 #endif
     m.attr("cpp_std") = cpp_std();
     m.attr("PYBIND11_INTERNALS_ID") = PYBIND11_INTERNALS_ID;
+    // The Python version the headers were compiled against; differs from the runtime version for
+    // stable-ABI modules.
+    m.attr("COMPILED_PYTHON_VERSION") = py::make_tuple(PY_MAJOR_VERSION, PY_MINOR_VERSION);
+    m.attr("LIMITED_API") =
+#if defined(Py_LIMITED_API)
+        true;
+#else
+        false;
+#endif
     // Free threaded Python uses UINT32_MAX for immortal objects.
     m.attr("PYBIND11_SIMPLE_GIL_MANAGEMENT") =
 #if defined(PYBIND11_SIMPLE_GIL_MANAGEMENT)

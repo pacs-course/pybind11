@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import operator
 import sys
 import types
 
@@ -28,6 +29,28 @@ def test_bool(doc):
 
 def test_int(doc):
     assert doc(m.get_int) == "get_int() -> int"
+
+
+@pytest.mark.parametrize(
+    ("func", "lo", "hi"),
+    [
+        (m.int_to_int, -(2**31), 2**31 - 1),
+        (m.int_to_long_long, -(2**63), 2**63 - 1),
+        (m.int_to_unsigned, 0, 2**32 - 1),
+        (m.int_to_unsigned_long_long, 0, 2**64 - 1),
+    ],
+)
+def test_int_conversion_overflow(func, lo, hi):
+    assert func(lo) == lo
+    assert func(hi) == hi
+    for value in (lo - 1, hi + 1, 2**100, -(2**100)):
+        with pytest.raises(OverflowError):
+            func(value)
+
+
+@pytest.mark.parametrize("value", [0, 1, -1, 2**64 - 1, 2**100, -(2**100)])
+def test_int_conversion_bool(value):
+    assert m.int_to_bool(value) is bool(value)
 
 
 def test_iterator(doc):
@@ -57,6 +80,186 @@ def test_iterable(doc):
     assert i == 1
     i = m.get_second_item_from_iterable(lst)
     assert i == 2
+
+
+def test_len_hint():
+    class Length:
+        def __len__(self):
+            return 3
+
+        def __length_hint__(self):
+            raise AssertionError("__len__ takes precedence")
+
+    class Hint:
+        def __length_hint__(self):
+            return 4
+
+    class InheritedHint(Hint):
+        pass
+
+    class CallableHint:
+        def __call__(self):
+            return 6
+
+    class HintWithCallable:
+        __length_hint__ = CallableHint()
+
+    class IntSubclass(int):
+        pass
+
+    shadowed_hint = Hint()
+    shadowed_hint.__length_hint__ = lambda: 99
+    for obj, expected in (
+        ([1, 2], 2),
+        (Length(), 3),
+        (Hint(), 4),
+        (InheritedHint(), 4),
+        (shadowed_hint, 4),
+        (HintWithCallable(), 6),
+        ((x for x in range(3)), 0),
+        (object(), 0),
+        (types.SimpleNamespace(__length_hint__=lambda: 4), 0),
+        (Hint, 0),
+    ):
+        assert m.len_hint(obj) == expected
+        if not env.GRAALPY:
+            # GraalPy's pure-Python operator.length_hint diverges from PyObject_LengthHint.
+            assert operator.length_hint(obj, 0) == expected
+
+    for value, expected in ((NotImplemented, 0), (True, 1), (IntSubclass(5), 5)):
+        obj = type("Hint", (), {"__length_hint__": lambda _self, value=value: value})()
+        assert m.len_hint(obj) == expected
+        if not env.GRAALPY:
+            assert operator.length_hint(obj, 0) == expected
+
+
+@pytest.mark.parametrize("with_hint", [False, True])
+@pytest.mark.parametrize("length_method", [lambda _self: "abc", None, 42])
+def test_len_hint_invalid_len(length_method, with_hint):
+    attrs = {"__len__": length_method}
+    if with_hint:
+        attrs["__length_hint__"] = lambda _self: 7
+    obj = type("Length", (), attrs)()
+    assert m.len_hint(obj) == operator.length_hint(obj, 0) == (7 if with_hint else 0)
+
+
+@pytest.mark.parametrize("hint_method", [None, 42])
+def test_len_hint_noncallable(hint_method):
+    obj = type("Hint", (), {"__length_hint__": hint_method})()
+    assert m.len_hint(obj) == operator.length_hint(obj, 0) == 0
+
+
+class LengthHintTypeError(TypeError):
+    pass
+
+
+@pytest.mark.parametrize("error_type", [TypeError, LengthHintTypeError])
+@pytest.mark.parametrize(
+    ("method", "with_hint"),
+    [("__len__", False), ("__len__", True), ("__length_hint__", False)],
+)
+def test_len_hint_type_error(method, with_hint, error_type):
+    def raise_error(_self):
+        raise error_type("length unavailable")
+
+    attrs = {method: raise_error}
+    if with_hint:
+        attrs["__length_hint__"] = lambda _self: 7
+    obj = type("Length", (), attrs)()
+    assert m.len_hint(obj) == operator.length_hint(obj, 0) == (7 if with_hint else 0)
+
+
+@pytest.mark.parametrize("method", ["__len__", "__length_hint__"])
+@pytest.mark.parametrize(
+    "error_type", [RuntimeError, ValueError, AttributeError, KeyboardInterrupt]
+)
+def test_len_hint_exception(method, error_type):
+    error = error_type("length failed")
+
+    def raise_error(_self):
+        raise error
+
+    obj = type("Length", (), {method: raise_error})()
+    if env.PYPY and error_type is AttributeError:
+        # PyPy's space.length_hint() suppresses AttributeError in addition to TypeError.
+        assert m.len_hint(obj) == operator.length_hint(obj, 0) == 0
+        return
+    for length_hint in (operator.length_hint, m.len_hint):
+        with pytest.raises(error_type) as excinfo:
+            length_hint(obj)
+        assert excinfo.value is error
+
+
+class IndexOnly:
+    def __index__(self):
+        return 3
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "error_type"),
+    [
+        ("__len__", -1, ValueError),
+        ("__len__", 1 << 100, OverflowError),
+        ("__length_hint__", "abc", TypeError),
+        pytest.param(
+            "__length_hint__",
+            IndexOnly(),
+            TypeError,
+            marks=pytest.mark.skipif(
+                env.PYPY or env.GRAALPY,
+                reason="PyPy and GraalPy accept __index__ results from __length_hint__",
+            ),
+        ),
+        pytest.param(
+            "__length_hint__",
+            -5,
+            ValueError,
+            marks=pytest.mark.skipif(
+                env.GRAALPY,
+                reason="GraalPy's PyObject_LengthHint raises TypeError for negative hints",
+            ),
+        ),
+        ("__length_hint__", 1 << 100, OverflowError),
+    ],
+)
+def test_len_hint_invalid_result(method, value, error_type):
+    obj = type("Length", (), {method: lambda _self: value})()
+    with pytest.raises(error_type):
+        m.len_hint(obj)
+    if not env.GRAALPY:
+        # GraalPy's pure-Python operator.length_hint does not check Py_ssize_t overflow.
+        with pytest.raises(error_type):
+            operator.length_hint(obj)
+
+
+@pytest.mark.parametrize("method", ["__len__", "__length_hint__"])
+@pytest.mark.parametrize("error_type", [RuntimeError, AttributeError, TypeError])
+def test_len_hint_descriptor_exception(method, error_type):
+    error = error_type("descriptor failed")
+
+    def raise_error(_self):
+        raise error
+
+    obj = type("Length", (), {method: property(raise_error)})()
+    if env.GRAALPY and method == "__length_hint__":
+        # GraalPy's pure-Python operator.length_hint accesses type(obj).__length_hint__
+        # without invoking descriptors, unlike its C-API PyObject_LengthHint.
+        with pytest.raises(error_type) as excinfo:
+            m.len_hint(obj)
+        assert excinfo.value is error
+        return
+    # Descriptor lookup and method invocation can have different error semantics.
+    try:
+        expected = operator.length_hint(obj, 0)
+    except error_type as exc:
+        expected = exc
+    if isinstance(expected, error_type):
+        assert expected is error
+        with pytest.raises(error_type) as excinfo:
+            m.len_hint(obj)
+        assert excinfo.value is error
+    else:
+        assert m.len_hint(obj) == expected
 
 
 def test_float(doc):
@@ -108,6 +311,26 @@ def test_none(doc):
     assert doc(m.print_none) == "print_none(arg0: None) -> None"
 
 
+def test_object_contains():
+    class OnlyIter:
+        def __iter__(self):
+            return iter([1, 2])
+
+    class RaisingContains:
+        def __contains__(self, item):
+            raise ValueError("contains failed")
+
+    assert m.object_contains([1, 2], 1) is True
+    assert m.object_contains([1, 2], 3) is False
+    # The `in` operator falls back to iteration when there is no __contains__.
+    assert m.object_contains(OnlyIter(), 2) is True
+    assert m.object_contains(OnlyIter(), 3) is False
+    with pytest.raises(ValueError, match="contains failed"):
+        m.object_contains(RaisingContains(), 1)
+    with pytest.raises(TypeError):
+        m.object_contains(object(), 1)
+
+
 def test_set(capture, doc):
     s = m.get_set()
     assert isinstance(s, set)
@@ -138,6 +361,13 @@ def test_set(capture, doc):
 
     assert doc(m.get_set) == "get_set() -> set"
     assert doc(m.print_anyset) == "print_anyset(arg0: set | frozenset) -> None"
+
+
+def test_set_add_unhashable():
+    s = set()
+    with pytest.raises(TypeError, match="unhashable"):
+        m.set_add(s, [])
+    assert s == set()
 
 
 def test_frozenset(capture, doc):
@@ -183,6 +413,15 @@ def test_dict(capture, doc):
     assert not m.dict_contains({}, 42)
     assert m.dict_contains({42: None}, 42)
     assert m.dict_contains({"foo": None}, "foo")
+
+    assert m.dict_get({42: "x"}, 42) == "x"
+    assert m.dict_get({}, 42) is None
+    assert m.dict_get({42: None}, 42, "default") is None
+    assert m.dict_get({}, 42, "default") == "default"
+    assert m.dict_get_cast({"foo": "bar"}) == "bar"
+    assert m.dict_get_cast({}) == 42
+    with pytest.raises(TypeError, match="unhashable"):
+        m.dict_get({}, [])
 
     assert doc(m.get_dict) == "get_dict() -> dict"
     assert doc(m.print_dict) == "print_dict(arg0: dict) -> None"
@@ -296,6 +535,10 @@ def test_bytearray():
     assert m.bytearray_size() == len("foo")
 
 
+def test_capsule_get_pointer_function_type():
+    assert m.capsule_get_pointer_function_type() == (42, 42)
+
+
 def test_capsule(capture):
     pytest.gc_collect()
     with capture:
@@ -385,6 +628,77 @@ def test_capsule(capture):
     )
 
 
+@pytest.mark.parametrize(
+    "getattr_with_default",
+    [m.getattr_with_default_char, m.getattr_with_default_handle],
+)
+def test_getattr_with_default(getattr_with_default):
+    value = object()
+    default = object()
+    obj = types.SimpleNamespace(attr=value)
+    assert getattr_with_default(obj, "attr", default) is value
+    assert getattr_with_default(obj, "missing", default) is default
+
+
+class CustomAttributeError(AttributeError):
+    pass
+
+
+@pytest.mark.parametrize(
+    "getattr_with_default",
+    [m.getattr_with_default_char, m.getattr_with_default_handle],
+)
+@pytest.mark.parametrize("lookup", ["__getattribute__", "__getattr__", "property"])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        AttributeError,
+        CustomAttributeError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        KeyboardInterrupt,
+    ],
+)
+def test_getattr_with_default_error(getattr_with_default, lookup, error_type):
+    error = error_type("attribute lookup failed")
+
+    class GetAttribute:
+        def __getattribute__(self, name):
+            if name == "attr":
+                raise error
+            return super().__getattribute__(name)
+
+    class GetAttr:
+        def __getattr__(self, name):
+            if name == "attr":
+                raise error
+            raise AttributeError(name)
+
+    class Property:
+        @property
+        def attr(self):
+            raise error
+
+    obj = {
+        "__getattribute__": GetAttribute,
+        "__getattr__": GetAttr,
+        "property": Property,
+    }[lookup]()
+    default = object()
+    if issubclass(error_type, AttributeError):
+        assert getattr_with_default(obj, "attr", default) is default
+    else:
+        with pytest.raises(error_type) as excinfo:
+            getattr_with_default(obj, "attr", default)
+        assert excinfo.value is error
+
+
+def test_getattr_with_default_non_string_name():
+    with pytest.raises(TypeError):
+        m.getattr_with_default_handle(object(), 123, None)
+
+
 def test_accessors():
     class SubTestObject:
         attr_obj = 1
@@ -413,6 +727,33 @@ def test_accessors():
     assert d["operator*"] == 7
     assert d["implicit_list"] == [1, 2, 3]
     assert all(x in TestObject.__dict__ for x in d["implicit_dict"])
+
+    assert m.accessor_int_key(((1, 2, 3), (4, 5, 6))) == {
+        1: "int",
+        0: "zero",
+        -1: "negative",
+        2: "size_t",
+        "read": "int",
+        "nested": 6,
+        "via_accessor": 4,
+        "list_object_key": 2,
+    }
+
+    assert m.accessor_string_key({"const": {"inner": 7}}) == {
+        "const": "lvalue",
+        "temp": "rvalue",
+        "nul\0key": "embedded",
+        "read": "lvalue",
+        "nested": 7,
+    }
+
+    if hasattr(m, "accessor_string_view_key"):
+        assert m.accessor_string_view_key({"view": {"inner": 7}}) == {
+            "view": "lvalue",
+            "nul\0key": "embedded",
+            "read": "lvalue",
+            "nested": 7,
+        }
 
     assert m.tuple_accessor(()) == (0, 1, 2)
 
@@ -685,6 +1026,7 @@ def test_memoryview(method, args, fmt, expected_view):
 
 
 @pytest.mark.xfail("env.PYPY", reason="getrefcount is not available")
+@pytest.mark.skipif("env.GRAALPY", reason="Different refcounting mechanism")
 @pytest.mark.parametrize(
     "method",
     [
@@ -837,6 +1179,49 @@ def test_cpp_iterators():
     assert m.passed_iterator(iter((-7, 3))) == -4
 
 
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_capi_sequence_end_error(error_type):
+    error = error_type("sequence length failed")
+
+    class BadLength:
+        def __getitem__(self, index):
+            raise AssertionError("end must not retrieve items")
+
+        def __len__(self):
+            raise error
+
+    with pytest.raises(error_type) as excinfo:
+        m.capi_sequence_end(BadLength())
+    assert excinfo.value is error
+    assert "__len__" in [entry.name for entry in excinfo.traceback]
+
+
+def test_capi_sequence_end_negative_length():
+    class NegativeLength:
+        def __getitem__(self, index):
+            raise AssertionError("end must not retrieve items")
+
+        def __len__(self):
+            return -1  # noqa: PLE0303 - deliberately invalid length
+
+    with pytest.raises(ValueError):
+        m.capi_sequence_end(NegativeLength())
+
+
+@pytest.mark.parametrize("values", [[], [4, 7]])
+@pytest.mark.parametrize("kind", [list, tuple, "custom"])
+def test_capi_sequence_end_valid(values, kind):
+    class CustomSequence:
+        def __getitem__(self, index):
+            return values[index]
+
+        def __len__(self):
+            return len(values)
+
+    sequence = CustomSequence() if kind == "custom" else kind(values)
+    assert m.capi_sequence_end(sequence) == len(values)
+
+
 def test_implementation_details():
     lst = [39, 43, 92, 49, 22, 29, 93, 98, 26, 57, 8]
     tup = tuple(lst)
@@ -963,6 +1348,34 @@ def test_inplace_lshift(a, b):
 def test_inplace_rshift(a, b):
     expected = a >> b
     assert m.inplace_rshift(a, b) == expected
+
+
+def test_typing_handle_annotations(doc):
+    assert (
+        doc(m.annotate_handle_default)
+        == "annotate_handle_default(arg0: float) -> float"
+    )
+    assert (
+        doc(m.annotate_handle_nocast) == "annotate_handle_nocast(arg0: float) -> float"
+    )
+    assert (
+        doc(m.annotate_handle_cast)
+        == "annotate_handle_cast(arg0: typing.SupportsFloat | typing.SupportsIndex) -> typing.SupportsFloat | typing.SupportsIndex"
+    )
+
+
+def test_typing_object_annotations(doc):
+    assert (
+        doc(m.annotate_object_default)
+        == "annotate_object_default(arg0: float) -> float"
+    )
+    assert (
+        doc(m.annotate_object_nocast) == "annotate_object_nocast(arg0: float) -> float"
+    )
+    assert (
+        doc(m.annotate_object_cast)
+        == "annotate_object_cast(arg0: typing.SupportsFloat | typing.SupportsIndex) -> typing.SupportsFloat | typing.SupportsIndex"
+    )
 
 
 def test_tuple_nonempty_annotations(doc):
@@ -1416,3 +1829,17 @@ def test_arg_return_type_hints(doc, backport_typehints):
 def test_const_kwargs_ref_to_str():
     assert m.const_kwargs_ref_to_str() == "{}"
     assert m.const_kwargs_ref_to_str(a=1) == "{'a': 1}"
+
+
+@pytest.mark.skipif("env.PYPY or env.GRAALPY", reason="Needs CPython refcounts")
+def test_typing_wrapper_load_does_not_leak_type():
+    # Heap type: static types are immortal on 3.12+
+    class Cls:
+        pass
+
+    obj = Cls()
+    for func in (m.identity_union, m.identity_optional):
+        before = sys.getrefcount(Cls)
+        for _ in range(10):
+            func(obj)
+        assert sys.getrefcount(Cls) == before

@@ -18,6 +18,9 @@ This module sets the following variables in your project:
   Directories where pybind11 and python headers are located.
 ``pybind11_INCLUDE_DIR``
   Directory where pybind11 headers are located.
+``pybind11_SRC_DIR``
+  Directory where the library sources for the opt-in precompiled mode are
+  located (used by ``pybind11_precompile``).
 ``pybind11_DEFINITIONS``
   Definitions necessary to use pybind11, namely USING_pybind11.
 ``pybind11_LIBRARIES``
@@ -67,12 +70,18 @@ from 3.12+ forward (3.15+ _highly_ recommended). If you set the minimum or
 maximum version of CMake to 3.27+, then FindPython is the default (since
 FindPythonInterp/FindPythonLibs has been removed via policy `CMP0148`).
 
-Starting in pybind11 3.0, the new mode is the default, but we provide backward
-compatible names (``PYTHON_*`` vs. the new ``Python_*`` names). Set the mode
-explicitly to avoid the compatibility defines. You can specify this mode
-explicitly by setting ``PYBIND11_FINDPYTHON`` to ``COMPAT``, but if you are changing
-your CMakeLists anyway, please just use the ``ON`` mode. A future release may
-default to ``ON``.
+With ``find_package``, classic mode is still the default for lower CMake versions
+if FindPython was not used first. With ``add_subdirectory``, the default is
+``COMPAT`` since pybind11 3.0.
+
+If you set ``PYBIND11_FINDPYTHON`` to ``COMPAT``, pybind11 uses FindPython with
+the classic names (``PYTHON_*`` vs. the new ``Python_*`` names). It reads
+``PYTHON_EXECUTABLE`` and ``PYBIND11_PYTHON_VERSION``, and sets the classic
+output variables, such as ``PYTHON_INCLUDE_DIRS``. This only applies if pybind11
+does the Python search; if FindPython was used first, the classic variables are
+not set. If you are changing your
+CMakeLists anyway, please just use the ``ON`` mode. A future release may default
+to ``ON``.
 
 New FindPython mode
 ^^^^^^^^^^^^^^^^^^^
@@ -100,8 +109,8 @@ you can either use the basic targets, or use the FindPython tools:
 If you build targets yourself, you may be interested in stripping the output
 for reduced size; this is the one other feature that the helper function gives you.
 
-Classic mode
-^^^^^^^^^^^^
+Classic mode (deprecated)
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Set PythonLibsNew variables to influence python detection and
 CMAKE_CXX_STANDARD to influence standard setting.
@@ -147,6 +156,7 @@ This module defines the following commands to assist with creating Python module
   pybind11_add_module(<target>
     [STATIC|SHARED|MODULE]
     [THIN_LTO] [OPT_SIZE] [NO_EXTRAS] [WITHOUT_SOABI]
+    [PRECOMPILE|NO_PRECOMPILE]
     <files>...
     )
 
@@ -162,6 +172,22 @@ default is ``MODULE``. There are several options:
   Disable the SOABI component (``PYBIND11_FINDPYTHON`` mode only).
 ``NO_EXTRAS``
   Disable all extras, exit immediately after making the module.
+``PRECOMPILE``
+  Link the target against the ``pybind11::precompiled`` static library
+  (created on first use); ``NO_PRECOMPILE`` opts a target out when the
+  ``PYBIND11_PRECOMPILE`` variable enables it globally.
+
+pybind11_precompile
+^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: cmake
+
+  pybind11_precompile()
+
+Create the ``pybind11::precompiled`` static library from the shipped sources
+(once per build tree). ``pybind11_add_module(... PRECOMPILE)`` calls this for
+you; call it directly to link ``pybind11::precompiled`` into your own
+targets.
 
 pybind11_strip
 ^^^^^^^^^^^^^^
@@ -210,6 +236,9 @@ Using ``find_package`` with version info is not recommended except for release v
 # Location of pybind11/pybind11.h
 # This will be relative unless explicitly set as absolute
 set(pybind11_INCLUDE_DIR "@pybind11_INCLUDEDIR@")
+
+# Location of the library sources for the opt-in precompiled mode
+set(pybind11_SRC_DIR "@pybind11_SRCDIR@")
 
 set(pybind11_LIBRARY "")
 set(pybind11_DEFINITIONS USING_pybind11)

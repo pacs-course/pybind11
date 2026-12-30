@@ -14,6 +14,7 @@
 #include "detail/descr.h"
 #include "detail/type_caster_base.h"
 
+#include <complex>
 #include <deque>
 #include <initializer_list>
 #include <list>
@@ -28,8 +29,6 @@
 // See `detail/common.h` for implementation of these guards.
 #if defined(PYBIND11_HAS_OPTIONAL)
 #    include <optional>
-#elif defined(PYBIND11_HAS_EXP_OPTIONAL)
-#    include <experimental/optional>
 #endif
 
 #if defined(PYBIND11_HAS_VARIANT)
@@ -79,22 +78,42 @@ inline bool object_is_instance_with_one_of_tp_names(PyObject *obj,
     if (PyType_Check(obj)) {
         return false;
     }
-    const char *obj_tp_name = Py_TYPE(obj)->tp_name;
-    for (const auto *tp_name : tp_names) {
-        if (std::strcmp(obj_tp_name, tp_name) == 0) {
-            return true;
-        }
-    }
-    return false;
+    // A user-defined class can have the same name without being iterable.
+    return tp_name_is_one_of(Py_TYPE(obj), tp_names) && PyIterable_Check(obj);
 }
 
-inline bool object_is_convertible_to_std_vector(const handle &src) {
+inline bool object_is_generator(PyObject *obj) {
+#if defined(Py_LIMITED_API)
+    // Exact type check, like PyGen_Check(): a user class named `generator` must not match.
+    // The import can release the GIL, so a plain function-local static could deadlock.
+    PYBIND11_CONSTINIT static gil_safe_call_once_and_store<PyTypeObject *> storage;
+    return Py_TYPE(obj)
+           == storage
+                  .call_once_and_store_result([] {
+                      return reinterpret_cast<PyTypeObject *>(
+                          object(module_::import("types").attr("GeneratorType")).release().ptr());
+                  })
+                  .get_stored();
+#else
+    return PyGen_Check(obj) != 0;
+#endif
+}
+
+inline bool object_is_convertible_to_std_vector(const handle &src, bool require_len = true) {
     // Allow sequence-like objects, but not (byte-)string-like objects.
     if (PySequence_Check(src.ptr()) != 0) {
-        return !PyUnicode_Check(src.ptr()) && !PyBytes_Check(src.ptr());
+        if (PyUnicode_Check(src.ptr()) != 0 || PyBytes_Check(src.ptr()) != 0) {
+            return false;
+        }
+        // PySequence_Check also matches map-like objects that have `__getitem__`
+        // but no `__len__`; probing those raises instead of trying the next
+        // overload (#5558). Casters that only iterate pass require_len = false.
+        // Special methods are looked up on the type.
+        return !require_len || PyList_Check(src.ptr()) != 0 || PyTuple_Check(src.ptr()) != 0
+               || hasattr(type::handle_of(src), "__len__");
     }
     // Allow generators, set/frozenset and several common iterable types.
-    return (PyGen_Check(src.ptr()) != 0) || (PyAnySet_Check(src.ptr()) != 0)
+    return object_is_generator(src.ptr()) || (PyAnySet_Check(src.ptr()) != 0)
            || object_is_instance_with_one_of_tp_names(
                src.ptr(), {"dict_keys", "dict_values", "dict_items", "map", "zip"});
 }
@@ -155,10 +174,47 @@ constexpr forwarded_type<T, U> forward_like(U &&u) {
 template <typename C>
 using has_reserve_method = std::is_same<decltype(std::declval<C>().reserve(0)), void>;
 
+// Provides the type_caster for each element that a container type_caster loads. The element
+// type_casters stay alive with this object only if the elements refer to them, for example the
+// elements of `std::vector<const char *>`.
+template <typename T, bool Keep = cast_refers_to_caster<T>::value>
+class element_casters {
+public:
+    struct slot {
+        // Value-initialized, as the kept type_casters are.
+        explicit slot(element_casters &) : caster() {}
+        make_caster<T> caster;
+    };
+    void clear() {}
+};
+
+template <typename T>
+class element_casters<T, true> {
+public:
+    struct slot {
+        explicit slot(element_casters &owner) : caster(owner.add()) {}
+        make_caster<T> &caster;
+    };
+    void clear() { kept.clear(); }
+
+    element_casters() = default;
+    // Not copyable: the loaded elements refer to the type_casters of the original.
+    element_casters(element_casters &&) = default;
+    element_casters &operator=(element_casters &&) = default;
+
+private:
+    make_caster<T> &add() {
+        kept.emplace_back();
+        return kept.back();
+    }
+    std::list<make_caster<T>> kept; // The elements refer to the nodes, which do not move.
+};
+
 template <typename Type, typename Key>
 struct set_caster {
     using type = Type;
     using key_conv = make_caster<Key>;
+    static constexpr bool refers_to_caster = cast_refers_to_caster<Key>::value;
 
 private:
     template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
@@ -167,9 +223,13 @@ private:
     }
     void reserve_maybe(const anyset &, void *) {}
 
+    element_casters<Key> key_casters;
+
     bool convert_iterable(const iterable &itbl, bool convert) {
+        key_casters.clear();
         for (const auto &it : itbl) {
-            key_conv conv;
+            typename element_casters<Key>::slot slot(key_casters);
+            key_conv &conv = slot.caster;
             if (!conv.load(it, convert)) {
                 return false;
             }
@@ -210,9 +270,10 @@ public:
         for (auto &&value : src) {
             auto value_ = reinterpret_steal<object>(
                 key_conv::cast(detail::forward_like<T>(value), policy, parent));
-            if (!value_ || !s.add(std::move(value_))) {
+            if (!value_) {
                 return handle();
             }
+            s.add(std::move(value_));
         }
         return s.release();
     }
@@ -226,8 +287,13 @@ template <typename Type, typename Key, typename Value>
 struct map_caster {
     using key_conv = make_caster<Key>;
     using value_conv = make_caster<Value>;
+    static constexpr bool refers_to_caster
+        = any_of<cast_refers_to_caster<Key>, cast_refers_to_caster<Value>>::value;
 
 private:
+    element_casters<Key> key_casters;
+    element_casters<Value> value_casters;
+
     template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
     void reserve_maybe(const dict &d, Type *) {
         value.reserve(d.size());
@@ -236,11 +302,19 @@ private:
 
     bool convert_elements(const dict &d, bool convert) {
         value.clear();
+        key_casters.clear();
+        value_casters.clear();
         reserve_maybe(d, &value);
         for (const auto &it : d) {
-            key_conv kconv;
-            value_conv vconv;
-            if (!kconv.load(it.first.ptr(), convert) || !vconv.load(it.second.ptr(), convert)) {
+            // `py::dict` iteration yields borrowed references. Retain both before
+            // constructing or using a caster, which can run Python code that removes the item.
+            const auto key = reinterpret_borrow<object>(it.first);
+            const auto mapped = reinterpret_borrow<object>(it.second);
+            typename element_casters<Key>::slot kslot(key_casters);
+            typename element_casters<Value>::slot vslot(value_casters);
+            key_conv &kconv = kslot.caster;
+            value_conv &vconv = vslot.caster;
+            if (!kconv.load(key, convert) || !vconv.load(mapped, convert)) {
                 return false;
             }
             value.emplace(cast_op<Key &&>(std::move(kconv)), cast_op<Value &&>(std::move(vconv)));
@@ -295,12 +369,15 @@ public:
                              + const_name("]"));
 };
 
-template <typename Type, typename Value>
+template <typename Type, typename Value, bool RequireLen = false>
 struct list_caster {
     using value_conv = make_caster<Value>;
+    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
     bool load(handle src, bool convert) {
-        if (!object_is_convertible_to_std_vector(src)) {
+        // Only std::vector (RequireLen) calls size() on the sequence, via
+        // reserve(); std::deque/std::list iterate without needing `__len__`.
+        if (!object_is_convertible_to_std_vector(src, RequireLen)) {
             return false;
         }
         if (isinstance<sequence>(src)) {
@@ -318,6 +395,8 @@ struct list_caster {
     }
 
 private:
+    element_casters<Value> value_casters;
+
     template <typename T = Type, enable_if_t<has_reserve_method<T>::value, int> = 0>
     void reserve_maybe(const sequence &s, Type *) {
         value.reserve(s.size());
@@ -327,9 +406,11 @@ private:
     bool convert_elements(handle seq, bool convert) {
         auto s = reinterpret_borrow<sequence>(seq);
         value.clear();
+        value_casters.clear();
         reserve_maybe(s, &value);
         for (const auto &it : seq) {
-            value_conv conv;
+            typename element_casters<Value>::slot slot(value_casters);
+            value_conv &conv = slot.caster;
             if (!conv.load(it, convert)) {
                 return false;
             }
@@ -352,7 +433,7 @@ public:
             if (!value_) {
                 return handle();
             }
-            PyList_SET_ITEM(l.ptr(), index++, value_.release().ptr()); // steals a reference
+            list_set_item(l.ptr(), index++, value_.release().ptr()); // steals a reference
         }
         return l.release();
     }
@@ -363,7 +444,8 @@ public:
 };
 
 template <typename Type, typename Alloc>
-struct type_caster<std::vector<Type, Alloc>> : list_caster<std::vector<Type, Alloc>, Type> {};
+struct type_caster<std::vector<Type, Alloc>> : list_caster<std::vector<Type, Alloc>, Type, true> {
+};
 
 template <typename Type, typename Alloc>
 struct type_caster<std::deque<Type, Alloc>> : list_caster<std::deque<Type, Alloc>, Type> {};
@@ -382,52 +464,114 @@ ArrayType vector_to_array(V &&v) {
     return vector_to_array_impl<ArrayType, V>(std::forward<V>(v), make_index_sequence<N>{});
 }
 
+// The element types for which `array_caster` assigns the elements of a `std::array`, instead of
+// constructing them: types for which that makes no difference.
+// * Scalar types, which have no constructors, assignment operators or destructors.
+// * `std::complex` of an arithmetic type. It is matched here, not through a trait that
+//   pybind11/complex.h specializes: the result must not depend on the headers included.
+// * `std::array`s of such types.
+// Other class types are always constructed. Type traits cannot identify the ones for which
+// assigning would be equivalent: they miss constructor templates that take over from the copy
+// and move constructors, and the difference between direct- and copy-initialization.
+template <typename T>
+struct is_plain_array_element : std::is_scalar<T> {};
+template <typename T>
+struct is_plain_array_element<std::complex<T>> : std::is_arithmetic<T> {};
+template <typename T, size_t N>
+struct is_plain_array_element<std::array<T, N>> : is_plain_array_element<T> {};
+
 template <typename ArrayType, typename Value, bool Resizable, size_t Size = 0>
 struct array_caster {
     using value_conv = make_caster<Value>;
+    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
 private:
+    // On the heap because `ArrayType` is not necessarily default constructible.
     std::unique_ptr<ArrayType> value;
+    element_casters<Value> value_casters;
 
-    template <bool R = Resizable, enable_if_t<R, int> = 0>
+    // A `std::array` is aggregate-initialized from a temporary `std::vector`, which needs an
+    // `index_sequence` of `Size` elements: very slow to compile for large `Size` (#5765).
+    // Assigning to the elements of a default-constructed array avoids that, but is used only
+    // for the `Value` types for which it makes no difference: `is_plain_array_element`.
+    // (In general it does: `boost::multi_array`, for example, does not resize on assignment.)
+    // It is also used only for `std::array` itself: another `ArrayType` does not need to have a
+    // default constructor or a mutable `operator[]`.
     bool convert_elements(handle seq, bool convert) {
-        auto l = reinterpret_borrow<sequence>(seq);
-        value.reset(new ArrayType{});
-        // Using `resize` to preserve the behavior exactly as it was before PR #5305
-        // For the `resize` to work, `Value` must be default constructible.
-        // For `std::valarray`, this is a requirement:
-        // https://en.cppreference.com/w/cpp/named_req/NumericType
-        value->resize(l.size());
-        size_t ctr = 0;
-        for (const auto &it : l) {
-            value_conv conv;
-            if (!conv.load(it, convert)) {
+        // Not in class scope: a `value_conv` that is only used for `cast()` does not need to
+        // have a `cast_op_type`.
+        using value_cast_op_type = typename value_conv::template cast_op_type<Value &&>;
+        // The caster also has to yield a `Value`, rather than something that converts to it, and
+        // the assignment has to be possible: it is not for a `std::array` of `const` elements.
+        using assign_elements = bool_constant<
+            Resizable
+            || (std::is_same<ArrayType, std::array<Value, Size>>::value
+                && is_plain_array_element<Value>::value
+                && std::is_same<remove_cv_t<remove_reference_t<value_cast_op_type>>,
+                                remove_cv_t<Value>>::value
+                && std::is_assignable<Value &, value_cast_op_type>::value)>;
+        return convert_elements(seq, convert, assign_elements{});
+    }
+
+    // Returns storage for `size` elements, or `nullptr` if `size` is not acceptable.
+    static std::unique_ptr<ArrayType> make_array(size_t size, std::true_type /*Resizable*/) {
+        // Custom resizable arrays may rely on an initializer-list constructor.
+        std::unique_ptr<ArrayType> array(new ArrayType{});
+        array->resize(size);
+        return array;
+    }
+    static std::unique_ptr<ArrayType> make_array(size_t size, std::false_type /*Resizable*/) {
+        return std::unique_ptr<ArrayType>(size == Size ? new ArrayType() : nullptr);
+    }
+
+    // Loads the items of `l` one by one and passes each loaded caster to `sink(i, conv)`.
+    // Indexes `l` up to `size`, which the caller determines only once, rather than iterating
+    // over `l`: the accesses stay in bounds even if the length of `l` changes underneath (e.g.
+    // if another thread resizes a list in a free-threaded build).
+    template <typename Sink>
+    bool load_elements(const sequence &l, size_t size, bool convert, Sink &&sink) {
+        value_casters.clear();
+        for (size_t i = 0; i < size; i++) {
+            // Before the item is fetched, as when iterating over `l`.
+            typename element_casters<Value>::slot slot(value_casters);
+            value_conv &conv = slot.caster;
+            const object item = l[i]; // Keeps the item alive while `conv` is in use.
+            if (!conv.load(item, convert)) {
                 return false;
             }
-            (*value)[ctr++] = cast_op<Value &&>(std::move(conv));
+            sink(i, std::move(conv));
         }
         return true;
     }
 
-    template <bool R = Resizable, enable_if_t<!R, int> = 0>
-    bool convert_elements(handle seq, bool convert) {
+    bool convert_elements(handle seq, bool convert, std::true_type /*assign_elements*/) {
         auto l = reinterpret_borrow<sequence>(seq);
-        if (l.size() != Size) {
+        const size_t size = l.size();
+        auto result = make_array(size, bool_constant<Resizable>{});
+        if (!result) {
             return false;
         }
-        // The `temp` storage is needed to support `Value` types that are not
-        // default-constructible.
-        // Deliberate choice: no template specializations, for simplicity, and
-        // because the compile time overhead for the specializations is deemed
-        // more significant than the runtime overhead for the `temp` storage.
+        if (!load_elements(l, size, convert, [&](size_t i, value_conv &&conv) {
+                (*result)[i] = cast_op<Value &&>(std::move(conv));
+            })) {
+            return false;
+        }
+        value = std::move(result);
+        return true;
+    }
+
+    bool convert_elements(handle seq, bool convert, std::false_type /*assign_elements*/) {
+        auto l = reinterpret_borrow<sequence>(seq);
+        const size_t size = l.size();
+        if (size != Size) {
+            return false;
+        }
         std::vector<Value> temp;
-        temp.reserve(l.size());
-        for (auto it : l) {
-            value_conv conv;
-            if (!conv.load(it, convert)) {
-                return false;
-            }
-            temp.emplace_back(cast_op<Value &&>(std::move(conv)));
+        temp.reserve(size);
+        if (!load_elements(l, size, convert, [&](size_t, value_conv &&conv) {
+                temp.emplace_back(cast_op<Value &&>(std::move(conv)));
+            })) {
+            return false;
         }
         value.reset(new ArrayType(vector_to_array<ArrayType, Size>(std::move(temp))));
         return true;
@@ -462,7 +606,7 @@ public:
             if (!value_) {
                 return handle();
             }
-            PyList_SET_ITEM(l.ptr(), index++, value_.release().ptr()); // steals a reference
+            list_set_item(l.ptr(), index++, value_.release().ptr()); // steals a reference
         }
         return l.release();
     }
@@ -524,10 +668,11 @@ template <typename Key, typename Value, typename Hash, typename Equal, typename 
 struct type_caster<std::unordered_map<Key, Value, Hash, Equal, Alloc>>
     : map_caster<std::unordered_map<Key, Value, Hash, Equal, Alloc>, Key, Value> {};
 
-// This type caster is intended to be used for std::optional and std::experimental::optional
+// Shared by std::optional and custom optional-like types.
 template <typename Type, typename Value = typename Type::value_type>
 struct optional_caster {
     using value_conv = make_caster<Value>;
+    static constexpr bool refers_to_caster = cast_refers_to_caster<Value>::value;
 
     template <typename T>
     static handle cast(T &&src, return_value_policy policy, handle parent) {
@@ -548,7 +693,9 @@ struct optional_caster {
         if (src.is_none()) {
             return true; // default-constructed value is already empty
         }
-        value_conv inner_caster;
+        value_casters.clear();
+        typename element_casters<Value>::slot slot(value_casters);
+        value_conv &inner_caster = slot.caster;
         if (!inner_caster.load(src, convert)) {
             return false;
         }
@@ -558,6 +705,9 @@ struct optional_caster {
     }
 
     PYBIND11_TYPE_CASTER(Type, value_conv::name | make_caster<none>::name);
+
+private:
+    element_casters<Value> value_casters;
 };
 
 #if defined(PYBIND11_HAS_OPTIONAL)
@@ -566,16 +716,6 @@ struct type_caster<std::optional<T>> : public optional_caster<std::optional<T>> 
 
 template <>
 struct type_caster<std::nullopt_t> : public void_caster<std::nullopt_t> {};
-#endif
-
-#if defined(PYBIND11_HAS_EXP_OPTIONAL)
-template <typename T>
-struct type_caster<std::experimental::optional<T>>
-    : public optional_caster<std::experimental::optional<T>> {};
-
-template <>
-struct type_caster<std::experimental::nullopt_t>
-    : public void_caster<std::experimental::nullopt_t> {};
 #endif
 
 /// Visit a variant and cast any found type to Python
@@ -603,6 +743,22 @@ struct visit_helper {
     }
 };
 
+template <typename Variant>
+struct variant_caster_storage {
+    using type = Variant;
+};
+
+#if defined(PYBIND11_HAS_VARIANT) && defined(PYBIND11_HAS_OPTIONAL)
+// Restrict deferred construction to std::variant. Custom variants may rely on direct
+// storage, for example by granting their caster access to a private constructor.
+template <typename... Ts>
+struct variant_caster_storage<std::variant<Ts...>> {
+    using Type = std::variant<Ts...>;
+    using type
+        = conditional_t<std::is_default_constructible<Type>::value, Type, std::optional<Type>>;
+};
+#endif
+
 /// Generic variant caster
 template <typename Variant>
 struct variant_caster;
@@ -610,14 +766,21 @@ struct variant_caster;
 template <template <typename...> class V, typename... Ts>
 struct variant_caster<V<Ts...>> {
     static_assert(sizeof...(Ts) > 0, "Variant must consist of at least one alternative.");
+    static constexpr bool refers_to_caster = any_of<cast_refers_to_caster<Ts>...>::value;
 
     template <typename U, typename... Us>
     bool load_alternative(handle src, bool convert, type_list<U, Us...>) {
-        auto caster = make_caster<U>();
-        if (caster.load(src, convert)) {
-            value = cast_op<U>(std::move(caster));
-            return true;
+        auto &casters = std::get<sizeof...(Ts) - sizeof...(Us) - 1>(alternative_casters);
+        casters.clear();
+        {
+            typename element_casters<U>::slot slot(casters);
+            make_caster<U> &caster = slot.caster;
+            if (caster.load(src, convert)) {
+                load_value<U>(caster, std::is_same<Type, decltype(value)>{});
+                return true;
+            }
         }
+        casters.clear(); // Do not keep the type_caster of a rejected alternative.
         return load_alternative(src, convert, type_list<Us...>{});
     }
 
@@ -641,7 +804,62 @@ struct variant_caster<V<Ts...>> {
     }
 
     using Type = V<Ts...>;
-    PYBIND11_TYPE_CASTER(Type, ::pybind11::detail::union_concat(make_caster<Ts>::name...));
+    static constexpr auto name = ::pybind11::detail::union_concat(make_caster<Ts>::name...);
+
+    template <typename T_, enable_if_t<std::is_same<Type, remove_cv_t<T_>>::value, int> = 0>
+    static handle cast(T_ *src, return_value_policy policy, handle parent) {
+        if (!src) {
+            return none().release();
+        }
+        if (policy == return_value_policy::take_ownership) {
+            auto h = cast(std::move(*src), policy, parent);
+            delete src;
+            return h;
+        }
+        return cast(*src, policy, parent);
+    }
+
+    // NOLINTBEGIN(google-explicit-constructor)
+    operator Type *() { return &loaded_value(value); }
+    operator Type &() { return loaded_value(value); }
+    operator Type &&() && { return std::move(loaded_value(value)); }
+    // NOLINTEND(google-explicit-constructor)
+    template <typename T_>
+    using cast_op_type = movable_cast_op_type<T_>;
+
+protected:
+    typename variant_caster_storage<Type>::type value;
+
+private:
+    template <typename U>
+    void load_value(make_caster<U> &caster, std::true_type) {
+        value = cast_op<U>(std::move(caster));
+    }
+
+    template <typename U>
+    void load_value(make_caster<U> &caster, std::false_type) {
+        using Ret = decltype(cast_op<U>(std::move(caster)));
+        if (!value) {
+            value.emplace(cast_op<U>(std::move(caster)));
+            return;
+        }
+        // The alternative can refer to the old value, which emplace() destroys first.
+        // Keep the value category, so that this does not need a move that the first load
+        // does not need.
+        typename std::decay<Ret>::type tmp(cast_op<U>(std::move(caster)));
+        value.emplace(static_cast<Ret &&>(tmp));
+    }
+
+    static Type &loaded_value(Type &storage) { return storage; }
+
+    // The optional storage is engaged after a successful load().
+    template <typename Storage>
+    static Type &loaded_value(Storage &storage) {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        return *storage;
+    }
+
+    std::tuple<element_casters<Ts>...> alternative_casters;
 };
 
 #if defined(PYBIND11_HAS_VARIANT)

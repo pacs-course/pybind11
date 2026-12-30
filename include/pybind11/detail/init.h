@@ -35,6 +35,10 @@ private:
     value_and_holder *value = nullptr;
 };
 
+/// Adds a `__reduce_ex__` to `cl` that makes pickle protocols 0 and 1 work with `__setstate__`.
+/// A `__reduce_ex__` that the user binds on `cl`, before or after this call, takes precedence.
+void add_pickle_reduce_ex(handle cl);
+
 PYBIND11_NAMESPACE_BEGIN(initimpl)
 
 inline void no_nullptr(const void *ptr) {
@@ -206,8 +210,8 @@ void construct(value_and_holder &v_h, Alias<Class> &&result, bool) {
 template <typename T, typename D>
 smart_holder init_smart_holder_from_unique_ptr(std::unique_ptr<T, D> &&unq_ptr,
                                                bool void_cast_raw_ptr) {
-    void *void_ptr = void_cast_raw_ptr ? static_cast<void *>(unq_ptr.get()) : nullptr;
-    return smart_holder::from_unique_ptr(std::move(unq_ptr), void_ptr);
+    return smart_holder::from_unique_ptr(
+        std::move(unq_ptr), /*mi_subobject_ptr*/ nullptr, void_cast_raw_ptr);
 }
 
 template <typename Class,
@@ -312,7 +316,7 @@ struct constructor {
         cl.def(
             "__init__",
             [](value_and_holder &v_h, Args... args) {
-                if (Py_TYPE(v_h.inst) == v_h.type->type) {
+                if (v_h.type_is_exact()) {
                     v_h.value_ptr()
                         = construct_or_initialize<Cpp<Class>>(std::forward<Args>(args)...);
                 } else {
@@ -388,7 +392,7 @@ struct factory<Func, void_type (*)(), Return(Args...), void_type()> {
     // instance, or the alias needs to be constructible from a `Class &&` argument.
     template <typename Class, typename... Extra>
     void execute(Class &cl, const Extra &...extra) && {
-#if defined(PYBIND11_CPP14)
+#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
         cl.def(
             "__init__",
             [func = std::move(class_factory)]
@@ -399,8 +403,7 @@ struct factory<Func, void_type (*)(), Return(Args...), void_type()> {
             [func]
 #endif
             (value_and_holder &v_h, Args... args) {
-                construct<Class>(
-                    v_h, func(std::forward<Args>(args)...), Py_TYPE(v_h.inst) != v_h.type->type);
+                construct<Class>(v_h, func(std::forward<Args>(args)...), !v_h.type_is_exact());
             },
             is_new_style_constructor(),
             extra...);
@@ -435,7 +438,7 @@ struct factory<CFunc, AFunc, CReturn(CArgs...), AReturn(AArgs...)> {
         static_assert(Class::has_alias,
                       "The two-argument version of `py::init()` can "
                       "only be used if the class has an alias");
-#if defined(PYBIND11_CPP14)
+#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
         cl.def(
             "__init__",
             [class_func = std::move(class_factory), alias_func = std::move(alias_factory)]
@@ -447,7 +450,7 @@ struct factory<CFunc, AFunc, CReturn(CArgs...), AReturn(AArgs...)> {
             [class_func, alias_func]
 #endif
             (value_and_holder &v_h, CArgs... args) {
-                if (Py_TYPE(v_h.inst) == v_h.type->type) {
+                if (v_h.type_is_exact()) {
                     // If the instance type equals the registered type we don't have inheritance,
                     // so don't need the alias and can construct using the class function:
                     construct<Class>(v_h, class_func(std::forward<CArgs>(args)...), false);
@@ -479,10 +482,13 @@ void setstate(value_and_holder &v_h, std::pair<T, O> &&result, bool need_alias) 
         // See PR #2972 for details.
         return;
     }
+    if (!v_h.holder_constructed()) {
+        v_h.type->init_instance(v_h.inst, nullptr);
+    }
     // Our tests never run into an unset dict, but being careful here for now (see #5658)
-    auto dict = getattr(reinterpret_cast<PyObject *>(v_h.inst), "__dict__", none());
+    auto dict = getattr(instance_object(v_h.inst), "__dict__", none());
     if (dict.is_none()) {
-        setattr(reinterpret_cast<PyObject *>(v_h.inst), "__dict__", d);
+        setattr(instance_object(v_h.inst), "__dict__", d);
     } else {
         // Keep the original object dict and just update it
         if (PyDict_Update(dict.ptr(), d.ptr()) < 0) {
@@ -524,7 +530,9 @@ struct pickle_factory<Get, Set, RetState(Self), NewInstance(ArgState)> {
     void execute(Class &cl, const Extra &...extra) && {
         cl.def("__getstate__", std::move(get), pos_only());
 
-#if defined(PYBIND11_CPP14)
+        add_pickle_reduce_ex(cl);
+
+#if defined(__cpp_init_captures) && __cpp_init_captures >= 201304L
         cl.def(
             "__setstate__",
             [func = std::move(set)]
@@ -535,8 +543,7 @@ struct pickle_factory<Get, Set, RetState(Self), NewInstance(ArgState)> {
             [func]
 #endif
             (value_and_holder &v_h, ArgState state) {
-                setstate<Class>(
-                    v_h, func(std::forward<ArgState>(state)), Py_TYPE(v_h.inst) != v_h.type->type);
+                setstate<Class>(v_h, func(std::forward<ArgState>(state)), !v_h.type_is_exact());
             },
             is_new_style_constructor(),
             extra...);

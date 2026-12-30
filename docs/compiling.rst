@@ -48,6 +48,8 @@ add a ``pyproject.toml`` file like this:
 
 You don't need setuptools files like ``MANIFEST.in``, ``setup.py``, or
 ``setup.cfg``, as this is not setuptools. See `scikit-build-core`_ for details.
+To ship one wheel per platform instead of one per Python version, see
+:doc:`advanced/stable_abi`.
 For projects you plan to upload to PyPI, be sure to fill out the ``[project]``
 table with other important metadata as well (see `Writing pyproject.toml`_).
 
@@ -348,7 +350,9 @@ function with the following signature:
 .. code-block:: cmake
 
     pybind11_add_module(<name> [MODULE | SHARED] [EXCLUDE_FROM_ALL]
-                        [NO_EXTRAS] [THIN_LTO] [OPT_SIZE] source1 [source2 ...])
+                        [NO_EXTRAS] [THIN_LTO] [OPT_SIZE] [PRECOMPILE | NO_PRECOMPILE]
+                        [STABLE_ABI | NO_STABLE_ABI]
+                        source1 [source2 ...])
 
 This function behaves very much like CMake's builtin ``add_library`` (in fact,
 it's a wrapper function around that command). It will add a library target
@@ -362,6 +366,22 @@ type is given, ``MODULE`` is used by default which ensures the creation of a
 Python-exclusive module. Specifying ``SHARED`` will create a more traditional
 dynamic library which can also be linked from elsewhere. ``EXCLUDE_FROM_ALL``
 removes this target from the default build (see CMake docs for details).
+
+.. note::
+
+    In FindPython mode, a non-stable-ABI ``SHARED`` library uses the same
+    Python linkage as a ``MODULE`` library on Apple platforms or when
+    ``Development.Embed`` is unavailable. Classic mode also uses module
+    linkage for ``SHARED`` libraries. On some platforms, such as Windows,
+    module linkage includes the Python library. On Apple platforms, linking
+    an extension against ``libpython`` can load a second Python runtime when
+    a statically linked interpreter imports it.
+
+    An executable that needs to supply Python linkage should link to
+    ``pybind11::embed``. This requires the embedding development files.
+    If your project calls ``find_package(Python ...)`` or
+    ``find_package(Python3 ...)`` itself, request ``Development.Embed`` in that
+    call before loading pybind11.
 
 Since pybind11 is a template library, ``pybind11_add_module`` adds compiler
 flags to ensure high quality code generation without bloat arising from long
@@ -404,6 +424,123 @@ optimizations remain disabled.
 
 .. _ThinLTO: http://clang.llvm.org/docs/ThinLTO.html
 
+``STABLE_ABI`` builds the module against the Python stable ABI
+(``Py_LIMITED_API``), so that one ``.abi3`` module runs on every CPython from
+the targeted version on (3.12 by default; set ``PYBIND11_STABLE_ABI_VERSION``
+to target a newer one). Set the CMake variable ``PYBIND11_STABLE_ABI`` to make
+it the default for all ``pybind11_add_module`` calls and use ``NO_STABLE_ABI``
+to opt a target out. This needs CMake 3.26+, the FindPython mode
+(``PYBIND11_FINDPYTHON=ON``) and CPython 3.12+ headers. Free-threaded
+builds produce ``.abi3t`` modules and need 3.15+; set ``PYBIND11_ABI3T`` to
+also build ``.abi3t`` modules with GIL-enabled CPython 3.15+. It is not
+available for PyPy or GraalPy. See :doc:`advanced/stable_abi` for the
+features that are not available under the stable ABI and for the
+scikit-build-core setup (``wheel.py-api`` plus ``SKBUILD_SABI_COMPONENT``).
+
+.. _precompile-mode:
+
+Pre-compiling part of pybind11
+------------------------------
+
+pybind11 is header-only by default: every translation unit compiles its own
+copy of the non-template implementation. The opt-in *precompiled* mode
+compiles that implementation once, into a static library built inside your
+own project with your own flags. This reduces the build time, most of all for
+projects with many translation units or many modules in one build.
+
+.. code-block:: cmake
+
+    pybind11_add_module(example PRECOMPILE example.cpp)
+
+The first ``PRECOMPILE`` target creates the library target
+``pybind11::precompiled``; further targets reuse it. Set the CMake variable
+``PYBIND11_PRECOMPILE`` to make it the default for all
+``pybind11_add_module`` calls; use ``NO_PRECOMPILE`` on a target to opt back
+out. For targets you create yourself, call the ``pybind11_precompile()``
+function and link ``pybind11::precompiled`` PRIVATE; the target carries the
+required ``PYBIND11_PRECOMPILED`` compile definition PUBLIC, so your sources
+also get it.
+
+Requirements and caveats:
+
+* The library and every module linking it must agree on the configuration
+  macros ``PYBIND11_INTERNALS_VERSION``, ``Py_GIL_DISABLED``,
+  ``PYBIND11_SIMPLE_GIL_MANAGEMENT``,
+  ``PYBIND11_DETAILED_ERROR_MESSAGES`` (defaults on in debug builds),
+  ``PYBIND11_HAS_SUBINTERPRETER_SUPPORT``,
+  ``PYBIND11_BACKWARD_COMPATIBILITY_TP_DICTOFFSET``,
+  ``PYBIND11_TYPE_CREATION_VIA_SPEC``, and
+  ``Py_LIMITED_API`` (including its numeric target version). A mismatch produces one
+  readable undefined symbol at link time referencing
+  ``pybind11_precompiled_config``.
+* Configuration macros that only change code inside the library (for example
+  ``PYBIND11_DISABLE_NEW_STYLE_INIT_WARNING``) must be defined when the
+  library is compiled; a definition only on your module has no effect. This
+  also applies to a custom ``PYBIND11_NAMESPACE`` visibility attribute: set
+  it at the directory level (``add_compile_definitions``) so that the library
+  gets it too.
+* The library picks up your directory-level flags and C++ standard when it is
+  first created, so set those before the first ``PRECOMPILE`` target. A
+  status message reports the directory that created the library.
+* The library is not compiled with link-time optimization, and the per-target
+  ``THIN_LTO`` and ``OPT_SIZE`` options of ``pybind11_add_module`` do not
+  apply to it. In a Release build this adds a few nanoseconds to each call of
+  a bound function (up to about 10% for a function that does nothing,
+  depending on the compiler; a few percent with LTO on the library). To change this, call ``pybind11_precompile()``
+  yourself and
+  set the properties on the created target, ``pybind11_precompiled`` (the
+  real target behind the ``pybind11::precompiled`` alias; CMake does not let
+  you set properties through an alias):
+
+  .. code-block:: cmake
+
+      pybind11_precompile()
+      set_target_properties(pybind11_precompiled PROPERTIES
+                            INTERPROCEDURAL_OPTIMIZATION ON)
+
+* The library is static and per-build-tree; it is never installed or shared
+  between projects. Each extension module links its own copy, which keeps
+  pybind11's per-module state the same as in header-only mode.
+* With ``STABLE_ABI`` the library is compiled against the limited API too.
+  One build tree cannot mix stable-ABI and regular precompiled modules, or
+  different stable ABI versions or abi3/abi3t targets; the first ``PRECOMPILE``
+  target decides, and a later mismatch is a configure error.
+* Not available with ``PYBIND11_NOPYTHON`` (the library needs Python
+  headers).
+
+For build systems other than CMake, the same sources ship with the pybind11
+package: compile ``pybind11_combined.cpp`` from the directory reported by
+``python -m pybind11 --srcdir`` (also available as
+``pybind11.get_source_dir()`` and the ``srcdir`` pkg-config variable) into
+a static library or into your extension, and define
+``PYBIND11_PRECOMPILED`` for every translation unit.
+
+With Meson, build the library once per build tree and link it into each
+extension module, the same as the CMake path:
+
+.. code-block:: meson
+
+    pybind11_dep = dependency('pybind11')
+    pybind11_src = run_command(py, ['-m', 'pybind11', '--srcdir'],
+                               check : true).stdout().strip()
+
+    pybind11_precompiled = static_library('pybind11_precompiled',
+        pybind11_src / 'pybind11_combined.cpp',
+        cpp_args : ['-DPYBIND11_PRECOMPILED'],
+        gnu_symbol_visibility : 'hidden',
+        dependencies : [pybind11_dep, py.dependency()])
+
+    py.extension_module('example', 'example.cpp',
+        cpp_args : ['-DPYBIND11_PRECOMPILED'],
+        link_with : pybind11_precompiled,
+        dependencies : [pybind11_dep])
+
+The configuration-macro rules above apply here too: the static library and
+every module that links it must be compiled with the same configuration
+macros, and ``-DPYBIND11_PRECOMPILED`` must appear in both ``cpp_args``
+lists. (``pybind11_dep.get_variable('srcdir')`` also reports the source
+directory when Meson finds pybind11 through pkg-config.)
+
 Configuration variables
 -----------------------
 
@@ -423,7 +560,7 @@ the ``-D<variable>=<value>`` flag. You can also manually set ``CXX_STANDARD``
 on a target or use ``target_compile_features`` on your targets - anything that
 CMake supports.
 
-Classic Python support: The target Python version can be selected by setting
+Classic and ``COMPAT`` Python support: The target Python version can be selected by setting
 ``PYBIND11_PYTHON_VERSION`` or an exact Python installation can be specified
 with ``PYTHON_EXECUTABLE``.  For example:
 

@@ -3,7 +3,7 @@
    Intro
    =====
 
-.. include:: readme.rst
+.. include:: ../README.rst
 
 .. only:: not latex
 
@@ -35,6 +35,7 @@
    advanced/cast/index
    advanced/pycpp/index
    advanced/embedding
+   advanced/stable_abi
    advanced/misc
    advanced/deprecated
 
@@ -45,5 +46,6 @@
    faq
    benchmark
    limitations
+   supported
    reference
    cmake/index

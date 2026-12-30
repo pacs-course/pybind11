@@ -46,6 +46,23 @@ def test_dense():
     assert_equal_ref(m.dense_copy_c(m.dense_r()))
 
 
+@pytest.mark.parametrize("matrix_type", ["matrix", "const_matrix"])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "automatic",
+        "automatic_reference",
+        "take_ownership",
+        "copy",
+        "move",
+        "reference",
+        "reference_internal",
+    ],
+)
+def test_null_matrix(matrix_type, policy):
+    assert getattr(getattr(m.null_matrix, policy), matrix_type)() is None
+
+
 def test_partially_fixed():
     ref2 = np.array([[0.0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15]])
     np.testing.assert_array_equal(m.partial_copy_four_rm_r(ref2), ref2)
@@ -118,6 +135,7 @@ def test_mutator_descriptors():
 
 
 def test_cpp_casting():
+    m.reset_refs()  # In case another test already changed it
     assert m.cpp_copy(m.fixed_r()) == 22.0
     assert m.cpp_copy(m.fixed_c()) == 22.0
     z = np.array([[5.0, 6], [7, 8]])
@@ -219,6 +237,66 @@ def test_negative_stride_from_python(msg):
         Invoked with: """
         + repr(np.array([7.0, 4.0, 1.0], dtype="float32"))
     )
+
+
+def test_stride_not_multiple_of_scalar_from_python():
+    """A field of a packed structured array has a stride that is not a multiple of the scalar
+    size.  Such an array must not be seen as contiguous (see #6159)."""
+
+    structured = np.zeros(3, dtype=[("a", "f4"), ("b", "i1")])
+    structured["a"] = [1.0, 2.0, 3.0]
+    structured["b"] = [7, 8, 9]
+    field = structured["a"]
+    assert field.strides[0] % field.itemsize != 0
+
+    # By value: the array is copied, the neighbouring field stays unchanged.
+    np.testing.assert_array_equal(m.double_col(field), [2.0, 4.0, 6.0])
+    np.testing.assert_array_equal(structured["a"], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(structured["b"], [7, 8, 9])
+
+    # A const Ref is also allowed to copy.
+    wide = np.zeros(6, dtype=[("a", "f8"), ("b", "i1")])
+    wide["a"] = np.arange(6.0)
+    assert m.get_elem_direct(wide["a"]) == 5.0
+
+    # A mutable Ref cannot map this layout, so it must be refused.
+    with pytest.raises(TypeError):
+        m.double_threec(field)
+    np.testing.assert_array_equal(structured["a"], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(structured["b"], [7, 8, 9])
+
+    mat = np.zeros((2, 3), dtype=[("a", "f8"), ("b", "i1")])
+    mat["a"] = np.arange(6.0).reshape((2, 3))
+    mat["b"] = 1
+    np.testing.assert_array_equal(
+        m.double_mat_rm(mat["a"]), 2.0 * np.arange(6.0).reshape((2, 3))
+    )
+    np.testing.assert_array_equal(m.diagonal(mat["a"]), [0.0, 4.0])
+    with pytest.raises(TypeError):
+        m.add_any(mat["a"], 0, 2, 100.0)
+    np.testing.assert_array_equal(mat["a"], np.arange(6.0).reshape((2, 3)))
+    np.testing.assert_array_equal(mat["b"], np.ones((2, 3), dtype="i1"))
+
+    # A const Ref with fully dynamic strides must copy too.
+    np.testing.assert_array_equal(
+        m.matrix_multiply(mat["a"], np.eye(3)), np.arange(6.0).reshape((2, 3))
+    )
+    reversed_mat = np.arange(6.0).reshape((2, 3))[::-1, ::-1]
+    np.testing.assert_array_equal(
+        m.matrix_multiply(reversed_mat, np.eye(3)), reversed_mat
+    )
+
+    # The stride of an axis of length 1 is not used, so a mutable Ref can map it.
+    buf = np.arange(4.0)
+    column = np.lib.stride_tricks.as_strided(buf, shape=(4, 1), strides=(8, 1))
+    m.add_any(column, 1, 0, 100.0)
+    np.testing.assert_array_equal(buf, [0.0, 101.0, 2.0, 3.0])
+    row = np.lib.stride_tricks.as_strided(buf, shape=(1, 4), strides=(1, 8))
+    m.add_any(row, 0, 2, 100.0)
+    np.testing.assert_array_equal(buf, [0.0, 101.0, 102.0, 3.0])
+    single = np.lib.stride_tricks.as_strided(buf, shape=(1,), strides=(1,))
+    m.add_any(single, 0, 0, 100.0)
+    np.testing.assert_array_equal(buf, [100.0, 101.0, 102.0, 3.0])
 
 
 def test_block_runtime_error_type_caster_eigen_ref_made_a_copy():
@@ -758,6 +836,41 @@ def test_sparse():
     assert_sparse_equal_ref(m.sparse_copy_c(m.sparse_c()))
     assert_sparse_equal_ref(m.sparse_copy_r(m.sparse_c()))
     assert_sparse_equal_ref(m.sparse_copy_c(m.sparse_r()))
+
+
+@pytest.mark.parametrize("layout", ["r", "c"])
+@pytest.mark.parametrize("readonly", ["data", "indices", "indptr", "all"])
+def test_sparse_readonly(layout, readonly):
+    pytest.importorskip("scipy")
+    matrix = getattr(m, f"sparse_{layout}")()
+    for name in ("data", "indices", "indptr"):
+        if readonly in (name, "all"):
+            getattr(matrix, name).flags.writeable = False
+
+    result = getattr(m, f"sparse_copy_{layout}")(matrix)
+    assert_sparse_equal_ref(result)
+    assert_sparse_equal_ref(matrix)
+    for name in ("data", "indices", "indptr"):
+        if readonly in (name, "all"):
+            assert not getattr(matrix, name).flags.writeable
+
+
+@pytest.mark.parametrize("layout", ["r", "c"])
+def test_sparse_noncanonical(layout):
+    sp = pytest.importorskip("scipy.sparse")
+    matrix_type = sp.csr_matrix if layout == "r" else sp.csc_matrix
+    # Unsorted inner indices, plus a duplicate entry (summed by scipy)
+    data = np.array([3, 1, 2, 4], dtype=np.float32)
+    indices = np.array([2, 0, 2, 1])
+    indptr = np.array([0, 3, 4, 4])
+    matrix = matrix_type((data, indices, indptr), shape=(3, 3))
+    assert not matrix.has_canonical_format
+
+    expected = matrix.toarray()
+    result = getattr(m, f"sparse_copy_{layout}")(matrix)
+    np.testing.assert_array_equal(result.toarray(), expected)
+    # The input is not modified
+    np.testing.assert_array_equal(matrix.indices, indices)
 
 
 def test_sparse_signature(doc):

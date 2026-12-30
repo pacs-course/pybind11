@@ -289,13 +289,11 @@ TEST_SUBMODULE(buffers, m) {
     class BrokenMatrix : public Matrix {
     public:
         BrokenMatrix(py::ssize_t rows, py::ssize_t cols) : Matrix(rows, cols) {}
-        void throw_runtime_error() { throw std::runtime_error("See PR #5324 for context."); }
     };
     py::class_<BrokenMatrix>(m, "BrokenMatrix", py::buffer_protocol())
         .def(py::init<py::ssize_t, py::ssize_t>())
-        .def_buffer([](BrokenMatrix &m) {
-            m.throw_runtime_error();
-            return py::buffer_info();
+        .def_buffer([](BrokenMatrix &) -> py::buffer_info {
+            throw std::runtime_error("See PR #5324 for context.");
         });
 
     // test_inherited_protocol
@@ -346,6 +344,22 @@ TEST_SUBMODULE(buffers, m) {
         .def(py::init<>())
         .def_readwrite("value", (int32_t DerivedBuffer::*) &DerivedBuffer::value)
         .def_buffer(&DerivedBuffer::get_buffer_info);
+
+    // test_def_buffer_in_derived_class
+    // Only the base class has py::buffer_protocol().
+    struct BufferOverride : public Buffer {
+        int32_t derived_value = 7;
+
+        py::buffer_info get_derived_buffer_info() {
+            return py::buffer_info(&derived_value,
+                                   sizeof(derived_value),
+                                   py::format_descriptor<int32_t>::format(),
+                                   1);
+        }
+    };
+    py::class_<BufferOverride, Buffer>(m, "BufferOverride")
+        .def(py::init<>())
+        .def_buffer(&BufferOverride::get_derived_buffer_info);
 
     struct BufferReadOnly {
         const uint8_t value = 0;

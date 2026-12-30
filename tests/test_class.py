@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import pickle
 import sys
 from unittest import mock
 
@@ -30,6 +31,23 @@ def test_obj_class_name():
     expected_name = "UserType" if env.PYPY else "pybind11_tests.UserType"
     assert m.obj_class_name(UserType(1)) == expected_name
     assert m.obj_class_name(UserType) == expected_name
+
+
+def test_obj_class_name_python_subclass():
+    class Derived(UserType):
+        pass
+
+    # The first instance caches the type in pybind11's internals; the name must not change.
+    assert m.obj_class_name(Derived) == "Derived"
+    assert m.obj_class_name(Derived(1)) == "Derived"
+    assert m.obj_class_name(Derived) == "Derived"
+
+
+def test_obj_class_name_dotted():
+    name = "a[b.c]"
+    cls = getattr(m.class_names, name)
+    expected_name = name if env.PYPY else f"{m.class_names.__name__}.{name}"
+    assert m.obj_class_name(cls) == expected_name
 
 
 def test_repr():
@@ -192,6 +210,90 @@ def test_qualname(doc):
     )
     assert m.NestBase.__module__ == "pybind11_tests.class_"
     assert m.NestBase.Nested.__module__ == "pybind11_tests.class_"
+    # tp_name (as reported by obj_class_name and CPython error messages) must
+    # include the enclosing class, not just the module and the bare name.
+    expected_tp_name = (
+        "NestBase.Nested" if env.PYPY else "pybind11_tests.class_.NestBase.Nested"
+    )
+    assert m.obj_class_name(m.NestBase.Nested) == expected_tp_name
+    if env.CPYTHON:
+        with pytest.raises(
+            AttributeError,
+            match=r"'pybind11_tests\.class_\.NestBase\.Nested' object has no attribute",
+        ):
+            _ = m.NestBase.Nested().nonexisting_attribute
+
+
+@pytest.mark.parametrize(
+    ("placement", "name"),
+    [
+        ("module", "Simple"),
+        ("module", "a.b"),
+        ("module", "a.b.c"),
+        ("module", "a[b]"),
+        ("module", "a[b.c]"),
+        ("module", "a.b[c]"),
+        ("nested", "a[b.c]"),
+        ("child", "Child"),
+        ("custom", "a[b.c]"),
+    ],
+)
+def test_class_names_match_type(request, placement, name):
+    """Bound classes follow Python's naming rules, including literal dots."""
+    if placement == "custom" and env.LIMITED_API:
+        pytest.skip("py::custom_type_setup is not available under Py_LIMITED_API")
+    scopes = {
+        "module": m.class_names,
+        "nested": m.NestBase,
+        "child": getattr(m.class_names, "a[b.c]"),
+        "custom": getattr(m.class_names, "custom", None),
+    }
+    scope = scopes[placement]
+    cls = getattr(scope, name)
+    module = scope.__name__ if isinstance(scope, type(m)) else scope.__module__
+    namespace = {"__module__": module}
+    if placement in {"nested", "child"}:
+        # type() needs an explicit qualified name for a dynamically nested class.
+        parent_name = "NestBase" if placement == "nested" else "a[b.c]"
+        parent = type(parent_name, (), {"__module__": module})
+        namespace["__qualname__"] = f"{parent.__qualname__}.{name}"
+    reference = type(name, (), namespace)
+    assert cls.__qualname__ == reference.__qualname__
+    assert cls.__module__ == reference.__module__
+    obj = cls()
+    assert obj.echo() is obj
+    assert f"{reference.__module__}.{reference.__qualname__}" in cls.echo.__doc__
+    if "." in name and (env.GRAALPY or (env.PYPY and sys.version_info >= (3, 12))):
+        request.applymarker(
+            pytest.mark.xfail(reason="The interpreter shortens dotted __name__")
+        )
+    assert cls.__name__ == reference.__name__
+    assert getattr(scope, cls.__name__) is cls
+
+
+@pytest.mark.skipif(
+    env.PYPY or env.GRAALPY, reason="Tests CPython's type creation paths"
+)
+def test_class_names_with_frozen_metaclass():
+    class FrozenNames(type(m.NestBase)):
+        def __setattr__(cls, name, value):
+            if name in {"__name__", "__qualname__"}:
+                raise TypeError("class names are frozen after creation")
+            super().__setattr__(name, value)
+
+    module_class, nested_class = m.class_names.bind_with_metaclass(
+        m.class_names, m.NestBase, FrozenNames
+    )
+    assert module_class.__name__ == "Frozen[pkg.Value]"
+    assert module_class.__qualname__ == "Frozen[pkg.Value]"
+    assert nested_class.__name__ == "FrozenInner"
+    assert nested_class.__qualname__ == "NestBase.FrozenInner"
+    for cls in (module_class, nested_class):
+        assert isinstance(cls, FrozenNames)
+        obj = cls()
+        assert obj.echo() is obj
+        with pytest.raises(TypeError, match="class names are frozen after creation"):
+            cls.__name__ = "Renamed"
 
 
 def test_inheritance(msg):
@@ -249,6 +351,144 @@ def test_inheritance_init(msg):
         RabbitHamster()
     expected = "m.class_.Hamster.__init__() must be called when overriding __init__"
     assert msg(exc_info.value) == expected
+
+
+def test_new_bypasses_init():
+    """`__new__` allocates the Python object but not the C++ one; using the instance before
+    `__init__` has run must raise instead of segfaulting."""
+
+    class PythonDerived(m.NewNoInit):
+        pass
+
+    for cls in (m.NewNoInit, PythonDerived):
+        obj = cls.__new__(cls)
+        for use in (obj.data, obj.v_data, obj.__getstate__):
+            with pytest.raises(ValueError) as exc_info:
+                use()
+            assert "Python instance is uninitialized" in str(exc_info.value)
+            assert "NewNoInit" in str(exc_info.value)
+
+        # Calling `__init__()` is the sanctioned way to finish an object made with `__new__()`.
+        obj.__init__(42)
+        assert obj.data() == 42
+        assert obj.v_data() == 42
+
+
+def test_new_then_setstate():
+    """`__new__` must not be blocked: pickle relies on it, and `__setstate__` finishes the
+    object off. This walks the protocol by hand, then checks the real thing."""
+    real_obj = m.NewNoInit(42)
+    assert real_obj.data() == 42
+    state = real_obj.__getstate__()
+
+    obj = m.NewNoInit.__new__(m.NewNoInit)  # NEWOBJ
+    obj.__setstate__(state)  # BUILD
+    assert obj.data() == 42
+    assert obj.v_data() == 42
+
+    for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+        assert pickle.loads(pickle.dumps(m.NewNoInit(7), protocol)).v_data() == 7
+
+
+def test_failed_old_style_init_does_not_leave_lazy_storage():
+    """If an old-style placement-new `__init__` throws before constructing the value, the
+    lazily allocated storage must not linger: later use must still raise, not segfault."""
+    obj = m.OldStyleInit.__new__(m.OldStyleInit)
+    with pytest.raises(RuntimeError, match="negative data"):
+        obj.__init__(-1)
+
+    # The failed __init__ already lazily allocated storage for `self`, so without cleanup the
+    # uninitialized-instance guard never fires again and this reads a garbage vtable pointer.
+    with pytest.raises(ValueError, match="uninitialized"):
+        obj.v_data()
+
+    # A successful retry is still allowed.
+    obj.__init__(42)
+    assert obj.v_data() == 42
+
+
+def test_old_style_setstate_remains_supported():
+    """Deprecated placement-new `__setstate__` may still obtain storage inside its callback."""
+    obj = m.OldStyleInit.__new__(m.OldStyleInit)
+    obj.__setstate__(43)
+    assert obj.data() == 43
+
+
+def test_old_style_init_reentrant_load_current_limitation():
+    """The historical broad lazy-allocation window retained during an old-style constructor
+    chain can expose a pointer to unconstructed storage through a reentrant load."""
+    obj = m.OldStyleInit.__new__(m.OldStyleInit)
+    seen = {}
+
+    class LoadOnIndex:
+        def __index__(self):
+            # This pointer-only probe deliberately does not inspect or dereference the storage.
+            seen["exposed"] = m.expose_old_style_init_pointer(obj)
+            raise TypeError("stop the constructor")
+
+    with pytest.raises(TypeError):
+        obj.__init__(LoadOnIndex())
+
+    assert seen == {"exposed": True}
+
+    # Failure cleanup removes the raw storage, so subsequent ordinary loads are rejected and a
+    # normal initialization retry remains possible.
+    with pytest.raises(ValueError, match="uninitialized"):
+        m.expose_old_style_init_pointer(obj)
+    obj.__init__(44)
+    assert obj.data() == 44
+
+
+def test_old_style_init_cleans_multiple_inheritance_sibling_storage():
+    """The old-style compatibility window is instance-wide, so a reentrant load can lazily
+    allocate an unconstructed sibling base slot. Scope cleanup must reset that slot too."""
+
+    class Derived(m.OldStyleInit, m.NewNoInit):
+        pass
+
+    obj = Derived.__new__(Derived)
+    seen = {}
+
+    class LoadSiblingOnIndex:
+        def __index__(self):
+            # Deliberately obtain but do not dereference the sibling's unconstructed storage.
+            seen["exposed"] = m.expose_new_no_init_pointer(obj)
+            return 45
+
+    m.OldStyleInit.__init__(obj, LoadSiblingOnIndex())
+
+    assert seen == {"exposed": True}
+    assert m.OldStyleInit.data(obj) == 45
+    with pytest.raises(ValueError, match="uninitialized"):
+        m.expose_new_no_init_pointer(obj)
+
+    # The sibling slot remains usable after the old-style constructor returns.
+    m.NewNoInit.__init__(obj, 46)
+    assert m.OldStyleInit.data(obj) == 45
+    assert m.NewNoInit.data(obj) == 46
+
+
+def test_reentrant_load_during_new_style_init():
+    """New-style constructors never need lazy allocation, so passing the half-built instance
+    to another bound function while `__init__` runs must raise, not hand out garbage."""
+    obj = m.NewNoInit.__new__(m.NewNoInit)
+    seen = {}
+
+    class Evil:
+        def __index__(self):
+            # Runs during int conversion of a pure new-style constructor. Its chain has no
+            # compatibility window for lazy allocation.
+            try:
+                seen["data"] = obj.data()
+            except ValueError as exc:
+                seen["error"] = exc
+            raise TypeError("stop the constructor")
+
+    with pytest.raises(TypeError):
+        obj.__init__(Evil())
+
+    assert "data" not in seen, f"handed out uninitialized storage: {seen['data']!r}"
+    assert "error" in seen
 
 
 @pytest.mark.parametrize(
@@ -413,6 +653,7 @@ def test_class_refcount():
         pass
 
     for cls in m.Dog, PyDog:
+        pytest.gc_collect()  # Garbage from earlier tests can hold a reference
         refcount_1 = refcount_immortal(cls)
         molly = [cls("Molly") for _ in range(10)]
         refcount_2 = refcount_immortal(cls)
@@ -483,6 +724,8 @@ def test_non_final_final():
 def test_exception_rvalue_abort():
     with pytest.raises(RuntimeError):
         m.PyPrintDestructor().throw_something()
+    # The destructor calls Python; on PyPy, a later GC at an arbitrary point can abort
+    pytest.gc_collect()
 
 
 # https://github.com/pybind/pybind11/issues/1568
@@ -573,3 +816,77 @@ def test_all_type_info_multithreaded():
 
         for thread in threads:
             thread.join()
+
+
+def test_cast_unregistered_type():
+    for func in (
+        m.cast_unregistered_type,
+        m.cast_unregistered_type_in_vector,
+        m.append_unregistered_type,
+        lambda: m.setattr_unregistered_type(m),
+    ):
+        with pytest.raises(TypeError, match="Unregistered type"):
+            func()
+
+
+def test_cast_null_result():
+    with pytest.raises(RuntimeError, match="Unable to convert .* to Python object"):
+        m.cast_null_result()
+
+
+def test_instantiate_pybind11_object_base():
+    base = m.NoConstructor.__base__
+    assert base.__name__.startswith("pybind11_object")
+    with pytest.raises(TypeError, match="no pybind11-registered base types"):
+        base()
+
+    class Derived(base):
+        pass
+
+    with pytest.raises(TypeError, match="no pybind11-registered base types"):
+        Derived()
+
+    # PyPy reads __module__ to make a qualified type name
+    class NoModule(base):
+        __module__ = None
+
+    with pytest.raises(TypeError, match="no pybind11-registered base types"):
+        NoModule()
+
+
+@pytest.mark.skipif(
+    not hasattr(m, "call_with_failing_calloc"), reason="Needs PyMem_SetAllocator"
+)
+def test_instance_allocation_failure():
+    # Two registered bases give the non-simple layout, which allocates
+    class Derived(m.NoConstructor, m.BaseClass):
+        pass
+
+    with pytest.raises(MemoryError):
+        m.call_with_failing_calloc(Derived)
+
+    gc.collect()
+    assert not any(type(o) is Derived for o in gc.get_objects())
+
+    if hasattr(m, "ref_events_with_failing_calloc"):
+        created, destroyed = m.ref_events_with_failing_calloc(Derived)
+        assert created == destroyed
+
+
+@pytest.mark.skipif(
+    not hasattr(m, "call_with_failing_object_alloc"),
+    reason="Needs PyMem_SetAllocator",
+)
+def test_type_info_cache_failure():
+    class Derived(m.NoConstructor, m.BaseClass):
+        pass
+
+    assert not m.has_type_info_cache(Derived)
+    # The weakref that removes the cache entry cannot be made
+    with pytest.raises(MemoryError):
+        m.call_with_failing_object_alloc(Derived)
+    assert not m.has_type_info_cache(Derived)
+
+    with pytest.raises(TypeError, match="No constructor defined"):
+        Derived()
+    assert m.has_type_info_cache(Derived)

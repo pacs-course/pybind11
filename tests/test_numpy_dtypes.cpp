@@ -57,7 +57,9 @@ PYBIND11_PACKED(struct NestedStruct {
 });
 
 std::ostream &operator<<(std::ostream &os, const NestedStruct &v) {
-    return os << "n:a=" << v.a << ";b=" << v.b;
+    // Copy: binding a reference to a member of a packed struct can be misaligned.
+    const SimpleStruct a = v.a;
+    return os << "n:a=" << a << ";b=" << v.b;
 }
 
 struct PartialStruct {
@@ -101,6 +103,28 @@ PYBIND11_PACKED(struct StructWithUglyNames {
     int8_t __x__;
     uint64_t __y__;
 });
+
+struct LayoutData {
+    int64_t n_;
+    double v_;
+};
+
+// Private members; the dtype comes from the layout-compatible LayoutData
+class LayoutWrapper {
+public:
+    LayoutWrapper() = default;
+    LayoutWrapper(int64_t n, double v) : data_{n, v} {}
+    double value() const { return data_.v_; }
+
+private:
+    LayoutData data_;
+};
+
+template <typename T1, typename T2>
+struct TemplatedStruct {
+    T1 a;
+    T2 b;
+};
 
 enum class E1 : int64_t { A = -1, B = 1 };
 enum E2 : uint8_t { X = 1, Y = 2 };
@@ -312,6 +336,21 @@ py::array_t<T> dispatch_array_increment(const py::array_t<T> &arr) {
 struct A {};
 struct B {};
 
+struct UserHalf {
+    uint16_t bits;
+};
+
+PYBIND11_NAMESPACE_BEGIN(PYBIND11_NAMESPACE)
+PYBIND11_NAMESPACE_BEGIN(detail)
+template <>
+struct npy_format_descriptor<UserHalf> {
+    static constexpr auto name = const_name("numpy.float16");
+    static constexpr int value = npy_api::NPY_HALF_;
+    static pybind11::dtype dtype() { return pybind11::dtype(/*typenum*/ value); }
+};
+PYBIND11_NAMESPACE_END(detail)
+PYBIND11_NAMESPACE_END(PYBIND11_NAMESPACE)
+
 TEST_SUBMODULE(numpy_dtypes, m) {
     try {
         py::module_::import("numpy");
@@ -352,6 +391,36 @@ TEST_SUBMODULE(numpy_dtypes, m) {
     PYBIND11_NUMPY_DTYPE(EnumStruct, e1, e2);
     PYBIND11_NUMPY_DTYPE(ComplexStruct, cflt, cdbl);
 
+    // test_templated_dtype
+    PYBIND11_NUMPY_DTYPE(PYBIND11_TYPE(TemplatedStruct<int32_t, float>), a, b);
+    PYBIND11_NUMPY_DTYPE_EX(PYBIND11_TYPE(TemplatedStruct<int16_t, uint16_t>), a, "x", b, "y");
+    m.def("templated_dtypes", []() {
+        return py::make_tuple(py::dtype::of<TemplatedStruct<int32_t, float>>(),
+                              py::dtype::of<TemplatedStruct<int16_t, uint16_t>>());
+    });
+
+    // test_direct_field_descriptor
+    m.def("direct_field_descriptors", []() {
+        struct CStringName {
+            // NOLINTNEXTLINE(google-explicit-constructor)
+            operator const char *() const { return "name_from_c_string_wrapper"; }
+        };
+
+        py::numpy_field_descriptor direct[]
+            = {PYBIND11_FIELD_DESCRIPTOR(SimpleStruct, uint_),
+               PYBIND11_FIELD_DESCRIPTOR_EX(SimpleStruct, float_, "flt"),
+               PYBIND11_FIELD_DESCRIPTOR(PYBIND11_TYPE(TemplatedStruct<int32_t, float>), b),
+               // The descriptor owns its name, so the name can come from a temporary
+               PYBIND11_FIELD_DESCRIPTOR_EX(
+                   SimpleStruct, bool_, std::string("name_from_a_temporary_string")),
+               PYBIND11_FIELD_DESCRIPTOR_EX(SimpleStruct, ldbl_, CStringName{})};
+        py::list names;
+        for (const auto &fd : direct) {
+            names.append(fd.name);
+        }
+        return names;
+    });
+
     // ... or after
     py::class_<PackedStruct>(m, "PackedStruct");
 
@@ -369,9 +438,30 @@ TEST_SUBMODULE(numpy_dtypes, m) {
 
     // Check that dtypes can be registered programmatically, both from
     // initializer lists of field descriptors and from other containers.
-    py::detail::npy_format_descriptor<A>::register_dtype({});
-    py::detail::npy_format_descriptor<B>::register_dtype(
-        std::vector<py::detail::field_descriptor>{});
+    py::register_numpy_dtype<A>({});
+    py::register_numpy_dtype<B>(std::vector<py::numpy_field_descriptor>{});
+
+    // test_register_numpy_dtype
+    static_assert(sizeof(LayoutWrapper) == sizeof(LayoutData), "layouts must match");
+    py::register_numpy_dtype<LayoutWrapper>(
+        {PYBIND11_FIELD_DESCRIPTOR_EX(LayoutData, n_, "count"),
+         PYBIND11_FIELD_DESCRIPTOR_EX(LayoutData, v_, "value")});
+    m.def("create_layout_wrappers", [](py::ssize_t n) {
+        py::array_t<LayoutWrapper> arr(n);
+        auto *ptr = arr.mutable_data();
+        for (py::ssize_t i = 0; i < n; i++) {
+            ptr[i] = LayoutWrapper(i, static_cast<double>(i) * 0.5);
+        }
+        return arr;
+    });
+    m.def("sum_layout_wrappers", [](const py::array_t<LayoutWrapper> &arr) {
+        auto view = arr.unchecked<1>();
+        double sum = 0;
+        for (py::ssize_t i = 0; i < view.shape(0); i++) {
+            sum += view(i).value();
+        }
+        return sum;
+    });
 
     // test_recarray, test_scalar_conversion
     m.def("create_rec_simple", &create_recarray<SimpleStruct>);
@@ -618,6 +708,21 @@ TEST_SUBMODULE(numpy_dtypes, m) {
     };
     PYBIND11_NUMPY_DTYPE(TrailingPaddingStruct, a, b);
     m.def("trailing_padding_dtype", []() { return py::dtype::of<TrailingPaddingStruct>(); });
+
+    // test_const_members (#2147); registered on call so a failure does not break import
+    struct ConstMembersStruct {
+        const double x;
+        const double y;
+    };
+    m.def("const_double_format", []() { return py::format_descriptor<const double>::format(); });
+    m.def("register_const_members_dtype", []() {
+        PYBIND11_NUMPY_DTYPE(ConstMembersStruct, x, y);
+        return py::dtype::of<ConstMembersStruct>();
+    });
+
+    // test_half_dtype (issue #4061)
+    m.def("half_dtype_num", []() { return py::dtype::num_of<UserHalf>(); });
+    m.def("half_roundtrip", [](const py::array_t<UserHalf> &arr) { return arr; });
 
     // test_string_array
     m.def("create_string_array", [](bool non_empty) {
