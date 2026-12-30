@@ -2,11 +2,11 @@
 #
 # This is the utility to install pybind11 in the Example tree
 #
-# create the build directory
-mkdir -p build
-#
-# go in the build directory (remove all old files in that dir if needed)
-cd build/
+# create the build directory if needed and verify that we can enter it
+if ! mkdir -p build || ! cd build/; then
+    echo "Error: cannot create or enter the build directory 'build'." >&2
+    exit 1
+fi
 #
 # run cmake
 #
@@ -23,5 +23,8 @@ make
 #install
 make install
 # remove build directory
-cd ..
+if ! cd ..; then
+    echo "Error: cannot return to the installation directory." >&2
+    exit 1
+fi
 rm -r -f build/
